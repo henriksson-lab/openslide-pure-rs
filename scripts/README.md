@@ -322,7 +322,7 @@ from `fixtures/reader-status.toml`; use
 fixtures/reader-status.toml` so the report follows the status contract instead
 of a hardcoded reader list. `--fail-on-fixture-candidates` turns a
 newly found local/public candidate into a manifest-update failure.
-The scheduled `Fixture Candidates` workflow adds `--fetch-index` to check the
+The manually triggered `Fixture Candidates` workflow adds `--fetch-index` to check the
 current OpenSlide testdata website for missing-reader candidates.
 
 ### `maturity-audit.sh`

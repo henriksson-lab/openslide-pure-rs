@@ -1437,7 +1437,6 @@ def validate_workflow_contracts() -> list[str]:
         ],
         ".github/workflows/fixture-candidates.yml": [
             "workflow_dispatch",
-            "schedule",
             "find-fixture-candidates.py",
             "--missing-from-reader-status",
             "--fetch-index",

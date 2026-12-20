@@ -34,8 +34,8 @@ python3 scripts/find-fixture-candidates.py \
   --fetch-index
 ```
 
-The `Fixture Candidates` workflow runs the same live OpenSlide `index.json`
-query on a weekly schedule and on manual dispatch. A non-empty local, checked-in
+Run the `Fixture Candidates` workflow manually from GitHub Actions to query the
+live OpenSlide `index.json`. A non-empty local, checked-in
 catalog, or live-index candidate for a missing reader fails the report check
 with `--fail-on-fixture-candidates` so the fixture can be added to the audit
 matrix instead of leaving README maturity labels stale.
