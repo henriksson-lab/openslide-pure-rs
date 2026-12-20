@@ -58,11 +58,11 @@ Source for the original OpenSlide format list:
 
 ## Real-data parity and benchmark snapshot
 
-Original benchmark baseline: this translation tracks the vendored OpenSlide
-source tree at `v4.0.0-530-g7bebe7ee` (`7bebe7ee2b51`), while
-the installed comparison stack used by the benchmark runner is
-`openslide-python 1.4.3` with `libopenslide 3.4.1`.
-Reference stack: openslide-python 1.4.3 with libopenslide 3.4.1.
+The Rust translation tracks upstream OpenSlide through commit
+[`d2236a83cd4bffcab49cc0b8a95b5e4597656a93`](https://github.com/openslide/openslide/commit/d2236a83cd4bffcab49cc0b8a95b5e4597656a93).
+The vendored C reference is `7bebe7ee2b51`. The intervening commits cover CI,
+dependencies, and test tooling without changing the C source.
+The benchmark runner uses openslide-python 1.4.3 with libopenslide 3.4.1.
 Checked-in benchmark baselines use command
 `scripts/bench-realdata.py --cpu-list 0-3 --region-size 128 --regions-per-level 1`.
 RSS is maximum resident set size from `/usr/bin/time -v`.

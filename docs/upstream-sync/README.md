@@ -1,19 +1,20 @@
-# Upstream OpenSlide comparison (vendored → latest)
+# Upstream OpenSlide tracking
 
-Systematic diff of the vendored reference against upstream `main`, to guide a
-future "systematic update" of the Rust translation.
+The Rust translation tracks upstream OpenSlide through
+[`d2236a83cd4bffcab49cc0b8a95b5e4597656a93`](https://github.com/openslide/openslide/commit/d2236a83cd4bffcab49cc0b8a95b5e4597656a93).
+The 18 commits since the vendored C reference cover CI, dependencies, and test
+tooling. [Compare the upstream commits](https://github.com/openslide/openslide/compare/7bebe7ee2b51...d2236a83cd4bffcab49cc0b8a95b5e4597656a93).
 
-The vendored `openslide/` C tree was **fast-forwarded to upstream `main`**
-(`7bebe7e`, `v4.0.0-530`, 2026-06-28) — it is now the latest. This document
-tracks transferring the reader-logic delta from the *previous* vendored point
-(`0338fcf`, `v4.0.0-377`, 2026-03-17) into the Rust port.
+This document records the earlier reader-logic delta from `0338fcf` to the
+vendored C reference at `7bebe7e`. See the [sync work plan](work-plan.md) for
+the status of those changes in Rust.
 
 | | commit | describe |
 | --- | --- | --- |
-| **Vendored now** (`openslide/`) | `7bebe7e` | `v4.0.0-530-g7bebe7e` (= upstream HEAD) |
+| **Vendored C reference** (`openslide/`) | `7bebe7e` | `v4.0.0-530-g7bebe7ee` |
 | **Previous vendored point** | `0338fcf` | `v4.0.0-377-g0338fcf` |
 
-**Delta to transfer: 153 commits** (47 touch `src/`). The C tree is
+**Historical delta: 153 commits** (47 touch `src/`). The C tree is
 reference-only (not compiled by cargo); the runtime we parity-test against is
 still 3.4.1. Stored diffs below are `0338fcf..7bebe7e`.
 
@@ -25,8 +26,8 @@ still 3.4.1. Stored diffs below are `0338fcf..7bebe7e`.
 - `commits_src.txt` / `commits_all.txt` — commit logs (47 src / 108 total, no merges)
 - `src_diffstat.txt` — per-file churn
 
-Regenerate: from `openslide/`, `git fetch origin main` then
-`git diff 0338fcf..origin/main`.
+Regenerate the historical diff from `openslide/` with
+`git diff 0338fcf..7bebe7e`.
 
 ## Where the change is (reader logic, 28 files)
 
