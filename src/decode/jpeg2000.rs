@@ -631,23 +631,21 @@ fn decode_openjp2_packed(
     request: &Jpeg2000DecodeRequest<'_>,
     output: openjp2::OutputFormat,
 ) -> Result<openjp2::DecodedImage> {
-    let expected = openjp2::ExpectedImage {
-        width: Some(request.options.expected_width),
-        height: Some(request.options.expected_height),
-        components: Some(request.options.expected_components),
+    let expected = openjp2::ExpectedImage::new()
+        .with_width(request.options.expected_width)
+        .with_height(request.options.expected_height)
+        .with_components(request.options.expected_components);
+    let format = if request.info.is_jp2_container {
+        openjp2::Format::Jp2
+    } else {
+        openjp2::Format::J2k
     };
-    let options = openjp2::DecodeOptions {
-        format: if request.info.is_jp2_container {
-            openjp2::Format::Jp2
-        } else {
-            openjp2::Format::J2k
-        },
-        threads: 0,
-        output,
-        upsampling: openjp2::Upsampling::Nearest,
-        expected: Some(expected),
-    };
-    openjp2::Decoder::decode_to_u8(request.data, options).map_err(|err| {
+    let decoder = openjp2::Decoder::new()
+        .format(format)
+        .threads(0)
+        .upsampling(openjp2::Upsampling::Nearest)
+        .expect_image(expected);
+    decoder.decode_to_u8(request.data, output).map_err(|err| {
         OpenSlideError::Decode(format!(
             "{} JPEG 2000 decode failed with {}: {err}",
             request.options.context,
@@ -2063,11 +2061,8 @@ mod tests {
             pixels,
         )
         .unwrap();
-        let options = openjp2::EncodeOptions {
-            num_resolutions: Some(1),
-            ..openjp2::EncodeOptions::default()
-        };
-        openjp2::Encoder::encode(&image, &options).unwrap()
+        let encoder = openjp2::Encoder::new().resolutions(1);
+        encoder.encode(&image).unwrap()
     }
 
     fn synthetic_codestream(width: u32, height: u32, components: u16, bits: u8) -> Vec<u8> {
