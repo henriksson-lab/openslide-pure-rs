@@ -37,7 +37,7 @@ byteorder = "1"
 flate2 = "1"
 lru = "0.12"
 tiff = "0.11"
-zstd-pure-rs = "0.1"
+zstd-pure-rs = { version = "0.3.0", git = "https://github.com/henriksson-lab/zstd-pure-rs", rev = "acea1c9e36a919d18f7dc7d9c672f45c5cee5c12" }
 dicom-toolkit-jpeg2000 = { version = "0.5", default-features = false, features = ["std", "openjph-htj2k"] }
 openjp2 = { package = "openjpeg2-pure-rs", version = "0.1" }
 jpegli = { package = "pure_jpegli", version = "1.0" }
