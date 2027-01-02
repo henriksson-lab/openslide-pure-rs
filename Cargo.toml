@@ -1,6 +1,6 @@
 [package]
 name = "openslide-pure-rs"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 description = "Whole slide image reader with Rust format parsers and optional native codec/compositor helpers"
 license = "LGPL-2.1-only"
@@ -39,7 +39,7 @@ flate2 = "1"
 lru = "0.12"
 tiff = "0.11"
 weezl = "0.1.12"
-zstd-pure-rs = { version = "0.4.0" }
+zstd-pure-rs = { version = "0.4.1" }
 dicom-toolkit-jpeg2000 = { version = "0.5", default-features = false, features = ["std", "openjph-htj2k"] }
 openjp2 = { package = "openjpeg2-pure-rs", version = "0.2.1" }
 jpegli = { package = "pure_jpegli", version = "1.0" }
