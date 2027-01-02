@@ -13,6 +13,7 @@ use crate::compressed::{
     CompressedLevelInfo, CompressedTile, CompressedTileMode, Jpeg2000Container, JpegColorSpace,
     JpegSubsampling, LossyCodec,
 };
+use crate::decode::compositor::read_at_fraction;
 use crate::decode::{self, ImageFormat};
 use crate::error::{OpenSlideError, Result};
 use crate::format::SlideBackend;
@@ -768,6 +769,8 @@ impl SlideBackend for HamamatsuSlide {
             .levels
             .get(level as usize)
             .ok_or_else(|| OpenSlideError::InvalidArgument(format!("Invalid level {}", level)))?;
+        let lx = x as f64 / level_data.downsample;
+        let ly = y as f64 / level_data.downsample;
         match &level_data.source {
             LevelSource::Vms {
                 image_files,
@@ -779,33 +782,39 @@ impl SlideBackend for HamamatsuSlide {
                 source_downsample,
                 restart_row_starts,
                 restart_info,
-            } => read_vms_region_rgba(
-                level_data,
-                image_files,
-                tile_dimensions,
-                *num_cols,
-                *tile_w,
-                *tile_h,
-                *source_downsample,
-                restart_row_starts.as_deref(),
-                restart_info.as_ref(),
-                image_file_sizes,
-                x,
-                y,
-                w,
-                h,
-            ),
+            } => read_at_fraction(channels, lx, ly, w, h, |lx, ly, w, h| {
+                read_vms_region_rgba(
+                    level_data,
+                    image_files,
+                    tile_dimensions,
+                    *num_cols,
+                    *tile_w,
+                    *tile_h,
+                    *source_downsample,
+                    restart_row_starts.as_deref(),
+                    restart_info.as_ref(),
+                    image_file_sizes,
+                    lx,
+                    ly,
+                    w,
+                    h,
+                )
+            }),
             LevelSource::Ndpi(ndpi)
                 if matches!(ndpi.compression, COMPRESSION_JPEG | COMPRESSION_OLD_JPEG)
                     && ndpi.planar_config == PLANARCONFIG_CONTIG =>
             {
-                read_ndpi_region_rgba(ndpi, level_data, x, y, w, h)
+                read_at_fraction(channels, lx, ly, w, h, |lx, ly, w, h| {
+                    read_ndpi_region_rgba(ndpi, level_data, lx, ly, w, h)
+                })
             }
             LevelSource::NdpiScaled(ndpi)
                 if matches!(ndpi.compression, COMPRESSION_JPEG | COMPRESSION_OLD_JPEG)
                     && ndpi.planar_config == PLANARCONFIG_CONTIG =>
             {
-                read_scaled_ndpi_region_rgba(ndpi, level_data, x, y, w, h)
+                read_at_fraction(channels, lx, ly, w, h, |lx, ly, w, h| {
+                    read_scaled_ndpi_region_rgba(ndpi, level_data, lx, ly, w, h)
+                })
             }
             _ => {
                 let size = w as usize * h as usize;
@@ -3065,8 +3074,8 @@ fn read_vms_region_rgba(
     restart_row_starts: Option<&[Option<Vec<u64>>]>,
     restart_info: Option<&Arc<JpegRestartInfo>>,
     image_file_sizes: &[u64],
-    x: i64,
-    y: i64,
+    lx: i64,
+    ly: i64,
     w: u32,
     h: u32,
 ) -> Result<RgbaImage> {
@@ -3074,15 +3083,11 @@ fn read_vms_region_rgba(
     if w == 0 || h == 0 {
         return Ok(output);
     }
-    for pixel in output.data.as_chunks_mut::<4>().0.iter_mut() {
-        pixel[3] = 255;
-    }
 
     let source_downsample = source_downsample.max(1.0);
     let relative_downsample = (level.downsample / source_downsample).max(1.0);
-    let source_downsample = (level.downsample / relative_downsample).max(1.0);
-    let view_x = x as f64 / source_downsample;
-    let view_y = y as f64 / source_downsample;
+    let view_x = lx as f64 * relative_downsample;
+    let view_y = ly as f64 * relative_downsample;
     let full_w = w as f64 * relative_downsample;
     let full_h = h as f64 * relative_downsample;
     let start_col = floor_div(view_x, tile_w as f64).max(0) as u64;
@@ -3469,8 +3474,8 @@ fn read_scaled_ndpi_region(
 fn read_ndpi_region_rgba(
     ndpi: &NdpiLevel,
     level: &Level,
-    x: i64,
-    y: i64,
+    lx: i64,
+    ly: i64,
     w: u32,
     h: u32,
 ) -> Result<RgbaImage> {
@@ -3478,12 +3483,9 @@ fn read_ndpi_region_rgba(
     if w == 0 || h == 0 {
         return Ok(output);
     }
-    for pixel in output.data.as_chunks_mut::<4>().0.iter_mut() {
-        pixel[3] = 255;
-    }
 
-    let lx = x as f64 / level.downsample;
-    let ly = y as f64 / level.downsample;
+    let lx = lx as f64;
+    let ly = ly as f64;
     let start_col = floor_div(lx, ndpi.tile_w as f64).max(0) as u64;
     let start_row = floor_div(ly, ndpi.tile_h as f64).max(0) as u64;
     let end_col = ceil_div(lx + w as f64, ndpi.tile_w as f64)
@@ -3533,8 +3535,8 @@ fn read_ndpi_region_rgba(
 fn read_scaled_ndpi_region_rgba(
     ndpi: &NdpiLevel,
     level: &Level,
-    x: i64,
-    y: i64,
+    lx: i64,
+    ly: i64,
     w: u32,
     h: u32,
 ) -> Result<RgbaImage> {
@@ -3542,16 +3544,12 @@ fn read_scaled_ndpi_region_rgba(
     if w == 0 || h == 0 {
         return Ok(output);
     }
-    for pixel in output.data.as_chunks_mut::<4>().0.iter_mut() {
-        pixel[3] = 255;
-    }
 
     let relative_downsample = ((ndpi.width as f64 / level.width as f64)
         .max(ndpi.height as f64 / level.height as f64))
     .max(1.0);
-    let source_downsample = (level.downsample / relative_downsample).max(1.0);
-    let view_x = x as f64 / source_downsample;
-    let view_y = y as f64 / source_downsample;
+    let view_x = lx as f64 * relative_downsample;
+    let view_y = ly as f64 * relative_downsample;
     let full_w = w as f64 * relative_downsample;
     let full_h = h as f64 * relative_downsample;
     let start_col = floor_div(view_x, ndpi.tile_w as f64).max(0) as u64;
@@ -5145,6 +5143,7 @@ fn blit_rgb_visible(
             let src_idx = (row as usize * src_width as usize + col as usize) * 3;
             let dst_idx = (dy as usize * dst.width as usize + dx as usize) * 4;
             dst.data[dst_idx..dst_idx + 3].copy_from_slice(&src_rgb[src_idx..src_idx + 3]);
+            dst.data[dst_idx + 3] = 255;
         }
     }
 }
@@ -6945,6 +6944,45 @@ mod tests {
         assert_eq!(rgb, vec![expected, expected, expected]);
         assert_eq!((sampled_w, sampled_h), (1, 1));
         assert_eq!(sampled, vec![expected, expected, expected]);
+    }
+
+    #[test]
+    fn ndpi_rgba_is_transparent_outside_the_level() {
+        let dir = unique_temp_dir("hamamatsu-ndpi-rgba-outside");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tile-data.bin");
+        fs::write(&path, ONE_PIXEL_JPEG).unwrap();
+        let ndpi = NdpiLevel {
+            path,
+            dir_index: 0,
+            endian: Endian::Little,
+            width: 1,
+            height: 1,
+            tile_w: 1,
+            tile_h: 1,
+            tiles_across: 1,
+            tiles_down: 1,
+            offsets: vec![0],
+            byte_counts: vec![ONE_PIXEL_JPEG.len() as u64],
+            compression: COMPRESSION_JPEG,
+            samples_per_pixel: 3,
+            bits_per_sample: vec![8, 8, 8],
+            photometric: PHOTOMETRIC_RGB,
+            planar_config: PLANARCONFIG_CONTIG,
+            jpeg_tables: None,
+            mcu_starts: None,
+        };
+        let level = Level {
+            width: 1,
+            height: 1,
+            downsample: 2.0,
+            source: LevelSource::Ndpi(ndpi.clone()),
+        };
+        let image = read_ndpi_region_rgba(&ndpi, &level, -1, 0, 3, 1).unwrap();
+        assert_eq!([0, 1, 2].map(|x| image.pixel(x, 0)[3]), [0, 255, 0]);
+        let image = read_scaled_ndpi_region_rgba(&ndpi, &level, -1, 0, 3, 1).unwrap();
+        assert_eq!([0, 1, 2].map(|x| image.pixel(x, 0)[3]), [0, 255, 0]);
+        let _ = fs::remove_dir_all(dir);
     }
 
     fn u16_sample_payload(samples: &[u8]) -> Vec<u8> {

@@ -9,6 +9,7 @@ use crate::compressed::{
     CompressedFileRange, CompressedLevelInfo, CompressedTile, CompressedTileMode,
     Jpeg2000Container, JpegColorSpace, LossyCodec,
 };
+use crate::decode::compositor::read_at_fraction;
 use crate::decode::{self, ImageFormat};
 use crate::error::{OpenSlideError, Result};
 use crate::format::{tiff, SlideBackend};
@@ -170,6 +171,15 @@ struct DicomLevel {
     tile_height: u32,
     tiles_across: u64,
     tiles_down: u64,
+}
+
+#[derive(Debug)]
+struct VisibleTile {
+    frame_index: u64,
+    visible_w: u32,
+    visible_h: u32,
+    dst_x: i64,
+    dst_y: i64,
 }
 
 #[derive(Debug)]
@@ -339,7 +349,7 @@ struct DimensionIndex {
 }
 
 pub fn detect(path: &Path) -> bool {
-    if is_tiff_like(path) {
+    if is_tiff_by_name(path) {
         return false;
     }
     let Ok((meta, _dataset_offset)) = read_file_meta(path) else {
@@ -349,11 +359,13 @@ pub fn detect(path: &Path) -> bool {
         .is_some_and(|uid| uid == VL_WHOLE_SLIDE_MICROSCOPY_IMAGE_STORAGE)
 }
 
-fn is_tiff_like(path: &Path) -> bool {
-    let Ok(header) = read_file_range(path, 0, 4) else {
-        return false;
-    };
-    matches!(header.as_slice(), b"II*\0" | b"MM\0*" | b"II+\0" | b"MM\0+")
+/// Whether a file that is both DICOM and TIFF is left to the generic TIFF reader.
+///
+/// As in OpenSlide this depends on the filename extension, in lower case.
+fn is_tiff_by_name(path: &Path) -> bool {
+    let name = path.as_os_str().as_encoded_bytes();
+    (name.ends_with(b".tif") || name.ends_with(b".tiff"))
+        && super::tiff::TiffFile::open(path).is_ok()
 }
 
 pub(crate) fn open(path: &Path) -> Result<Box<dyn SlideBackend>> {
@@ -803,7 +815,7 @@ impl DicomSlide {
                 };
                 let downsample_x = width as f64 / level.width as f64;
                 let downsample_y = height as f64 / level.height as f64;
-                level.downsample = downsample_x.max(downsample_y);
+                level.downsample = (downsample_x + downsample_y) / 2.0;
                 levels.push(level.clone());
                 level_slides.push(Some(slide));
             }
@@ -1388,55 +1400,132 @@ impl DicomSlide {
         }
 
         let mut output = vec![0; w as usize * h as usize * 3];
-        let tile_w = level_data.tile_width as i64;
-        let tile_h = level_data.tile_height as i64;
-        let col_start = floor_div(x, tile_w).clamp(0, level_data.tiles_across as i64);
-        let row_start = floor_div(y, tile_h).clamp(0, level_data.tiles_down as i64);
-        let col_end =
-            ceil_div(x.saturating_add(w as i64), tile_w).clamp(0, level_data.tiles_across as i64);
-        let row_end =
-            ceil_div(y.saturating_add(h as i64), tile_h).clamp(0, level_data.tiles_down as i64);
+        for tile in self.visible_tiles(level_data, x, y, w, h) {
+            if self.try_blit_native_rgb_frame(
+                tile.frame_index,
+                level_data,
+                tile.visible_w,
+                tile.visible_h,
+                &mut output,
+                w,
+                h,
+                tile.dst_x,
+                tile.dst_y,
+            )? {
+                continue;
+            }
+            let decoded = self.decode_frame(tile.frame_index)?;
+            blit_rgb(
+                &decoded,
+                tile.visible_w,
+                tile.visible_h,
+                &mut output,
+                w,
+                h,
+                tile.dst_x,
+                tile.dst_y,
+            );
+        }
 
+        Ok(output)
+    }
+
+    /// Read all of the image in this file, for an associated image.
+    fn read_whole_image(&self) -> Result<RgbaImage> {
+        let level = self
+            .levels
+            .first()
+            .ok_or_else(|| OpenSlideError::Format("DICOM image has no level".into()))?;
+        let (Ok(width), Ok(height)) = (u32::try_from(level.width), u32::try_from(level.height))
+        else {
+            return Err(OpenSlideError::UnsupportedFormat(
+                "DICOM associated image is too large to decode as RGBA".into(),
+            ));
+        };
+        let whole_frame = (level.tile_width, level.tile_height) == (width, height);
+        if self.number_of_frames == 1 && whole_frame && self.read_unsupported_reason.is_none() {
+            // as in OpenSlide, whatever position the file gives for the frame
+            let frame = self.decode_frame(0)?;
+            let mut rgb = vec![0; width as usize * height as usize * 3];
+            blit_rgb(&frame, width, height, &mut rgb, width, height, 0, 0);
+            return Ok(rgb_to_rgba(width, height, &rgb));
+        }
+        let rgb = self.read_region_rgb(0, 0, 0, width, height)?;
+        Ok(rgb_to_rgba(width, height, &rgb))
+    }
+
+    /// The tiles of a level that have a frame and overlap a region.
+    fn visible_tiles(
+        &self,
+        level: &DicomLevel,
+        x: i64,
+        y: i64,
+        w: u32,
+        h: u32,
+    ) -> Vec<VisibleTile> {
+        let tile_w = level.tile_width as i64;
+        let tile_h = level.tile_height as i64;
+        let col_start = floor_div(x, tile_w).clamp(0, level.tiles_across as i64);
+        let row_start = floor_div(y, tile_h).clamp(0, level.tiles_down as i64);
+        let col_end =
+            ceil_div(x.saturating_add(w as i64), tile_w).clamp(0, level.tiles_across as i64);
+        let row_end =
+            ceil_div(y.saturating_add(h as i64), tile_h).clamp(0, level.tiles_down as i64);
+
+        let mut tiles = Vec::new();
         for row in row_start..row_end {
             for col in col_start..col_end {
-                let Some(frame_index) =
-                    self.frame_index_for_tile(level_data, col as u64, row as u64)
+                let Some(frame_index) = self.frame_index_for_tile(level, col as u64, row as u64)
                 else {
                     continue;
                 };
-                let tile_origin_x = col * tile_w;
-                let tile_origin_y = row * tile_h;
-                let visible_w = (level_data.width - col as u64 * level_data.tile_width as u64)
-                    .min(level_data.tile_width as u64) as u32;
-                let visible_h = (level_data.height - row as u64 * level_data.tile_height as u64)
-                    .min(level_data.tile_height as u64) as u32;
-                if self.try_blit_native_rgb_frame(
+                tiles.push(VisibleTile {
                     frame_index,
-                    level_data,
-                    visible_w,
-                    visible_h,
-                    &mut output,
-                    w,
-                    h,
-                    tile_origin_x - x,
-                    tile_origin_y - y,
-                )? {
-                    continue;
-                }
-                let decoded = self.decode_frame(frame_index)?;
-                blit_rgb(
-                    &decoded,
-                    visible_w,
-                    visible_h,
-                    &mut output,
-                    w,
-                    h,
-                    tile_origin_x - x,
-                    tile_origin_y - y,
-                );
+                    visible_w: (level.width - col as u64 * level.tile_width as u64)
+                        .min(level.tile_width as u64) as u32,
+                    visible_h: (level.height - row as u64 * level.tile_height as u64)
+                        .min(level.tile_height as u64) as u32,
+                    dst_x: col * tile_w - x,
+                    dst_y: row * tile_h - y,
+                });
             }
         }
+        tiles
+    }
 
+    /// Read a region of this file whose position is in its own pixels. Pixels
+    /// without a tile stay transparent.
+    fn read_rgba(
+        &self,
+        channels: [Option<u32>; 4],
+        x: i64,
+        y: i64,
+        w: u32,
+        h: u32,
+    ) -> Result<RgbaImage> {
+        let rgb = self.read_region_rgb(x, y, 0, w, h)?;
+        let mut output = RgbaImage::new(w, h);
+        let pixels = output.data.as_chunks_mut::<4>().0;
+        for (rgb, rgba) in rgb.as_chunks::<3>().0.iter().zip(pixels.iter_mut()) {
+            for (value, channel) in rgba.iter_mut().zip(channels) {
+                if let Some(channel) = channel {
+                    *value = rgb[channel as usize];
+                }
+            }
+        }
+        if channels[3].is_none() {
+            let clamp = |value: i64, len: u32| value.clamp(0, i64::from(len)) as usize;
+            for tile in self.visible_tiles(&self.levels[0], x, y, w, h) {
+                let cols = clamp(tile.dst_x, w)..clamp(tile.dst_x + i64::from(tile.visible_w), w);
+                let rows = clamp(tile.dst_y, h)..clamp(tile.dst_y + i64::from(tile.visible_h), h);
+                for row in rows {
+                    let start = row * w as usize;
+                    for pixel in &mut pixels[start + cols.start..start + cols.end] {
+                        pixel[3] = 255;
+                    }
+                }
+            }
+        }
         Ok(output)
     }
 
@@ -1728,26 +1817,23 @@ impl SlideBackend for DicomSlide {
             }
         }
 
-        let rgb = self.read_region_rgb(x, y, level, w, h)?;
-        let size = w as usize * h as usize;
-        let mut rgba = vec![0u8; size * 4];
-        if channels[3].is_none() {
-            for pixel in rgba.as_chunks_mut::<4>().0.iter_mut() {
-                pixel[3] = 255;
-            }
-        }
-
-        for i in 0..size.min(rgb.len() / 3) {
-            let rgb_idx = i * 3;
-            let rgba_idx = i * 4;
-            for (out_idx, channel) in channels.iter().enumerate() {
-                if let Some(channel) = channel {
-                    rgba[rgba_idx + out_idx] = rgb[rgb_idx + *channel as usize];
-                }
-            }
-        }
-
-        RgbaImage::from_rgba(w, h, rgba)
+        let downsample = self
+            .levels
+            .get(level as usize)
+            .ok_or_else(|| OpenSlideError::InvalidArgument(format!("Invalid level {level}")))?
+            .downsample;
+        let slide = match self.level_slides.get(level as usize) {
+            Some(Some(slide)) => slide,
+            _ => self,
+        };
+        read_at_fraction(
+            channels,
+            x as f64 / downsample,
+            y as f64 / downsample,
+            w,
+            h,
+            |lx, ly, w, h| slide.read_rgba(channels, lx, ly, w, h),
+        )
     }
 
     fn properties(&self) -> &HashMap<String, String> {
@@ -1798,34 +1884,14 @@ impl SlideBackend for DicomSlide {
 
     fn read_associated_image(&self, name: &str) -> Result<RgbaImage> {
         if let Some(image) = self.associated_images.get(name) {
-            let slide = DicomSlide::open_with_series(&image.path, false)?;
-            let level = slide.levels.first().ok_or_else(|| {
-                OpenSlideError::Format("DICOM associated image has no level".into())
-            })?;
-            if level.width > u32::MAX as u64 || level.height > u32::MAX as u64 {
-                return Err(OpenSlideError::UnsupportedFormat(
-                    "DICOM associated image is too large to decode as RGBA".into(),
-                ));
-            }
-            let rgb = slide.read_region_rgb(0, 0, 0, level.width as u32, level.height as u32)?;
-            return Ok(rgb_to_rgba(level.width as u32, level.height as u32, &rgb));
+            return DicomSlide::open_with_series(&image.path, false)?.read_whole_image();
         }
         if self.associated_image_name.as_deref() != Some(name) {
             return Err(OpenSlideError::InvalidArgument(format!(
                 "Unknown DICOM associated image: {name}"
             )));
         }
-        let level = self
-            .levels
-            .first()
-            .ok_or_else(|| OpenSlideError::Format("DICOM image has no level".into()))?;
-        if level.width > u32::MAX as u64 || level.height > u32::MAX as u64 {
-            return Err(OpenSlideError::UnsupportedFormat(
-                "DICOM associated image is too large to decode as RGBA".into(),
-            ));
-        }
-        let rgb = self.read_region_rgb(0, 0, 0, level.width as u32, level.height as u32)?;
-        Ok(rgb_to_rgba(level.width as u32, level.height as u32, &rgb))
+        self.read_whole_image()
     }
 
     fn debug_grid_tile_count(&self, _channel: u32, level: u32) -> usize {
@@ -5294,14 +5360,11 @@ mod tests {
         let _ = fs::remove_file(path);
     }
 
-    #[test]
-    fn rejects_dual_personality_dicom_tiff_like_upstream() {
-        let path = std::env::temp_dir().join(format!(
-            "openslide_rs_rejects_dual_personality_dicom_tiff_{}",
-            std::process::id()
-        ));
+    /// A file with DICOM meta information that starts like a TIFF. With
+    /// `directory`, it also has the TIFF directory that the header points to.
+    fn dual_personality_file(magic: &[u8; 4], directory: bool) -> Vec<u8> {
         let mut data = vec![0; DICM_OFFSET as usize];
-        data[0..4].copy_from_slice(b"II*\0");
+        data[..4].copy_from_slice(magic);
         data.extend_from_slice(DICM_MAGIC);
         write_explicit_element(
             &mut data,
@@ -5309,43 +5372,135 @@ mod tests {
             b"UI",
             VL_WHOLE_SLIDE_MICROSCOPY_IMAGE_STORAGE.as_bytes(),
         );
+        if directory {
+            let offset = data.len() as u32;
+            data[4..8].copy_from_slice(&offset.to_le_bytes());
+            // one entry, ImageWidth = 1, and no further directory
+            data.extend_from_slice(&1u16.to_le_bytes());
+            data.extend_from_slice(&256u16.to_le_bytes());
+            data.extend_from_slice(&4u16.to_le_bytes());
+            data.extend_from_slice(&1u32.to_le_bytes());
+            data.extend_from_slice(&1u32.to_le_bytes());
+            data.extend_from_slice(&0u32.to_le_bytes());
+        }
+        data
+    }
+
+    #[test]
+    fn dicom_that_is_also_tiff_is_rejected_by_filename_like_upstream() {
+        for (name, is_dicom) in [
+            ("dual.dcm", true),
+            ("dual", true),
+            ("dual.tif", false),
+            ("dual.tiff", false),
+            ("dual.TIF", true),
+            ("dual.Tiff", true),
+        ] {
+            let path =
+                test_path("").with_file_name(format!("openslide_rs_{}_{name}", std::process::id()));
+            fs::write(&path, dual_personality_file(b"II*\0", true)).unwrap();
+            assert!(tiff::TiffFile::open(&path).is_ok());
+            assert_eq!(detect(&path), is_dicom, "{name}");
+            if !is_dicom {
+                let err = open(&path).err().unwrap();
+                assert!(matches!(err, OpenSlideError::UnsupportedFormat(_)));
+            }
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn dicom_that_only_starts_like_tiff_is_accepted_like_upstream() {
+        for magic in [b"II*\0", b"II+\0"] {
+            for name in ["magic", "magic.dcm", "magic.tif"] {
+                let path = test_path("")
+                    .with_file_name(format!("openslide_rs_{}_{name}", std::process::id()));
+                fs::write(&path, dual_personality_file(magic, false)).unwrap();
+                assert!(detect(&path), "{name}");
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    #[test]
+    fn associated_image_ignores_the_frame_position_like_upstream() {
+        let path = test_path("associated_image_ignores_the_frame_position.dcm");
+        let mut data = dicom_preamble(TS_EXPLICIT_VR_LE);
+        write_common_wsi_dataset_with_image_type(
+            &mut data,
+            TS_EXPLICIT_VR_LE,
+            1,
+            1,
+            1,
+            1,
+            1,
+            "RGB",
+            b"ORIGINAL\\PRIMARY\\LABEL\\NONE",
+        );
+        write_per_frame_positions(&mut data, &[FramePosition { column: 3, row: 2 }]);
+        write_explicit_element(&mut data, TAG_PIXEL_DATA, b"OB", &[1, 2, 3]);
         fs::write(&path, data).unwrap();
 
-        assert!(!detect(&path));
-        let err = match open(&path) {
-            Ok(_) => panic!("expected dual-personality DICOM-TIFF to be unsupported"),
-            Err(err) => err,
-        };
-        assert!(matches!(err, OpenSlideError::UnsupportedFormat(_)));
-
+        let slide = DicomSlide::open_with_series(&path, false).unwrap();
+        let image = slide.read_associated_image("label").unwrap();
+        assert_eq!(image.data, [1, 2, 3, 255]);
         let _ = fs::remove_file(path);
     }
 
     #[test]
-    fn rejects_dual_personality_bigtiff_dicom_like_upstream() {
-        let path = std::env::temp_dir().join(format!(
-            "openslide_rs_rejects_dual_personality_bigtiff_dicom_{}",
-            std::process::id()
-        ));
-        let mut data = vec![0; DICM_OFFSET as usize];
-        data[0..4].copy_from_slice(b"II+\0");
-        data.extend_from_slice(DICM_MAGIC);
-        write_explicit_element(
-            &mut data,
-            TAG_MEDIA_STORAGE_SOP_CLASS_UID,
-            b"UI",
-            VL_WHOLE_SLIDE_MICROSCOPY_IMAGE_STORAGE.as_bytes(),
-        );
-        fs::write(&path, data).unwrap();
+    fn level_reads_between_pixels_and_outside_follow_upstream() {
+        let path = test_path("level_reads_between_pixels_base.dcm");
+        let low_path = test_path("level_reads_between_pixels_low.dcm");
+        let series_uid = test_series_uid(547);
+        for (path, size, image_type, pixels) in [
+            (
+                &path,
+                4,
+                &b"ORIGINAL\\PRIMARY\\VOLUME\\NONE"[..],
+                vec![50; 48],
+            ),
+            (
+                &low_path,
+                2,
+                &b"DERIVED\\PRIMARY\\VOLUME\\RESAMPLED"[..],
+                [[10, 20, 30], [110, 120, 130]].concat().repeat(2),
+            ),
+        ] {
+            let mut data = dicom_preamble(TS_EXPLICIT_VR_LE);
+            write_common_wsi_dataset_with_image_type(
+                &mut data,
+                TS_EXPLICIT_VR_LE,
+                size,
+                size,
+                size as u16,
+                size as u16,
+                1,
+                "RGB",
+                image_type,
+            );
+            let uid = series_uid.as_bytes();
+            write_explicit_element(&mut data, TAG_SERIES_INSTANCE_UID, b"UI", uid);
+            write_explicit_element(&mut data, TAG_PIXEL_DATA, b"OB", &pixels);
+            fs::write(path, data).unwrap();
+        }
 
-        assert!(!detect(&path));
-        let err = match open(&path) {
-            Ok(_) => panic!("expected dual-personality DICOM-BigTIFF to be unsupported"),
-            Err(err) => err,
-        };
-        assert!(matches!(err, OpenSlideError::UnsupportedFormat(_)));
+        let slide = DicomSlide::open(&path).unwrap();
+        assert_eq!(slide.level_downsample(1), Some(2.0));
+        let rgb = [Some(0), Some(1), Some(2), None];
+        let row = |x, y, level| slide.read_region_rgba(rgb, x, y, level, 4, 1).unwrap().data;
+        assert_eq!(
+            row(-2, 0, 1),
+            [0, 0, 0, 0, 10, 20, 30, 255, 110, 120, 130, 255, 0, 0, 0, 0]
+        );
+        // half a pixel to the left: the two pixels at the edge are half covered
+        assert_eq!(
+            row(-1, 0, 1),
+            [10, 20, 30, 128, 60, 70, 80, 255, 110, 120, 129, 128, 0, 0, 0, 0]
+        );
+        assert_eq!(row(0, 4, 0), [0; 16]);
 
         let _ = fs::remove_file(path);
+        let _ = fs::remove_file(low_path);
     }
 
     #[test]
@@ -6001,7 +6156,8 @@ mod tests {
         assert_eq!(slide.level_count(), 2);
         assert_eq!(slide.level_dimensions(0), Some((2, 1)));
         assert_eq!(slide.level_dimensions(1), Some((1, 1)));
-        assert_eq!(slide.level_downsample(1), Some(2.0));
+        // the average of both directions, as in OpenSlide
+        assert_eq!(slide.level_downsample(1), Some(1.5));
         let red = slide.read_region(0, 0, 0, 1, 1, 1).unwrap();
         assert_eq!(red.data, vec![9]);
 

@@ -189,7 +189,7 @@ Only slides with both tables are affected.
 - Upstream: libjpeg, OpenJPEG and cairo
 - Here: pure Rust JPEG, JPEG 2000 and compositing
 
-Pixels differ slightly through rounding and the blending of edges with low alpha. In the measurements in `README.md` the mean absolute difference per channel was below 1.0 for each test slide.
+Pixels differ slightly through rounding and the blending of edges with low alpha. A region that starts between two pixels of a level is interpolated with weights in steps of 1/128 pixel; cairo rounds differently, which changes a channel by at most 3. In the measurements in `README.md` the mean absolute difference per channel was below 1.0 for each test slide.
 
 ### OPENSLIDE-D013: Single channels can be read
 - Reason: api

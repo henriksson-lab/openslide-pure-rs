@@ -1,4 +1,5 @@
 use crate::error::{OpenSlideError, Result};
+use crate::pixel::RgbaImage;
 
 #[derive(Debug, Clone, Copy)]
 pub struct RgbBlit<'a> {
@@ -124,6 +125,120 @@ pub fn blit_rgb_to_rgba_many_same_src(
         )?;
     }
     Ok(())
+}
+
+/// The fraction of a pixel that an interpolated read still tells apart is `1 / PHASES`.
+const PHASES: u32 = 128;
+
+/// Read a region that starts at (`lx`, `ly`) in the pixels of a level, which may
+/// lie between two pixels.
+///
+/// OpenSlide paints each tile with cairo, which then interpolates between the
+/// neighbouring pixels and treats the area without tiles as transparent. Tiles
+/// that meet at whole pixels give the same result, up to rounding, when the
+/// whole pixels are read first, with `read(x, y, w, h)`, and weighted once.
+/// `read` must leave pixels without image data at zero.
+pub(crate) fn read_at_fraction(
+    channels: [Option<u32>; 4],
+    lx: f64,
+    ly: f64,
+    w: u32,
+    h: u32,
+    read: impl FnOnce(i64, i64, u32, u32) -> Result<RgbaImage>,
+) -> Result<RgbaImage> {
+    let (x, fx) = split_fraction(lx);
+    let (y, fy) = split_fraction(ly);
+    if (fx == 0 && fy == 0) || w == 0 || h == 0 {
+        return read(x, y, w, h);
+    }
+    let too_large = || OpenSlideError::InvalidArgument("Region is too large".into());
+    let src_w = w.checked_add(u32::from(fx != 0)).ok_or_else(too_large)?;
+    let src_h = h.checked_add(u32::from(fy != 0)).ok_or_else(too_large)?;
+    let src = read(x, y, src_w, src_h)?;
+    let src = src.data.as_chunks::<4>().0;
+
+    let weights = [
+        (PHASES - fx) * (PHASES - fy),
+        fx * (PHASES - fy),
+        (PHASES - fx) * fy,
+        fx * fy,
+    ];
+    let src_w = src_w as usize;
+    let right = usize::from(fx != 0);
+    let below = if fy != 0 { src_w } else { 0 };
+    let straight_alpha = channels[3].is_none();
+    let mut output = RgbaImage::new(w, h);
+    let rows = output.data.as_chunks_mut::<4>().0;
+    for (row, dst_row) in rows.chunks_exact_mut(w as usize).enumerate() {
+        let top = &src[row * src_w..(row + 1) * src_w];
+        let bottom = &src[row * src_w + below..(row + 1) * src_w + below];
+        for (col, dst) in dst_row.iter_mut().enumerate() {
+            let pixels = [
+                &top[col],
+                &top[col + right],
+                &bottom[col],
+                &bottom[col + right],
+            ];
+            for (channel, value) in dst.iter_mut().enumerate() {
+                let sum: u32 = pixels
+                    .iter()
+                    .zip(weights)
+                    .map(|(pixel, weight)| u32::from(pixel[channel]) * weight)
+                    .sum();
+                *value = ((sum + PHASES * PHASES / 2) / (PHASES * PHASES)) as u8;
+            }
+            let alpha = u32::from(dst[3]);
+            if straight_alpha && alpha != 0 && alpha != 255 {
+                for value in &mut dst[..3] {
+                    *value = ((u32::from(*value) * 255 + alpha / 2) / alpha).min(255) as u8;
+                }
+            }
+        }
+    }
+    Ok(output)
+}
+
+/// Clear the pixels of a region that lie outside the level, where a tile at the
+/// right or bottom edge still has padding.
+pub(crate) fn clear_outside_level(
+    image: &mut RgbaImage,
+    lx: i64,
+    ly: i64,
+    level_width: u64,
+    level_height: u64,
+) {
+    let inside = |start: i64, size: u64, len: u32| {
+        let end = i64::try_from(size)
+            .unwrap_or(i64::MAX)
+            .saturating_sub(start);
+        let clamp = |value: i64| value.clamp(0, i64::from(len)) as usize;
+        clamp(start.saturating_neg())..clamp(end)
+    };
+    let cols = inside(lx, level_width, image.width);
+    let rows = inside(ly, level_height, image.height);
+    if image.width == 0 {
+        return;
+    }
+    let data = image.data.as_chunks_mut::<4>().0;
+    for (row, pixels) in data.chunks_exact_mut(image.width as usize).enumerate() {
+        if rows.contains(&row) && !cols.is_empty() {
+            pixels[..cols.start].fill([0; 4]);
+            pixels[cols.end..].fill([0; 4]);
+        } else {
+            pixels.fill([0; 4]);
+        }
+    }
+}
+
+/// Split a position into the whole pixel and the nearest `1 / PHASES` of a pixel.
+fn split_fraction(position: f64) -> (i64, u32) {
+    let whole = position.floor();
+    let phase = ((position - whole) * f64::from(PHASES)).round() as u32;
+    if phase == PHASES {
+        (whole as i64 + 1, 0)
+    } else {
+        (whole as i64, phase)
+    }
 }
 
 fn validate_blit(
@@ -754,6 +869,51 @@ mod tests {
             dst_x: 0.0,
             dst_y: 0.0,
         }
+    }
+
+    #[test]
+    fn fractional_read_weights_four_pixels() {
+        let rgb = [Some(0), Some(1), Some(2), None];
+        let read = |x: i64, y: i64, w: u32, h: u32| {
+            assert_eq!((x, y, w, h), (-1, 2, 3, 2));
+            let mut image = RgbaImage::new(w, h);
+            image.data[4..8].copy_from_slice(&[100, 0, 0, 255]);
+            image.data[8..12].copy_from_slice(&[200, 0, 0, 255]);
+            image.data[20..24].copy_from_slice(&[0, 80, 0, 255]);
+            Ok(image)
+        };
+        let image = read_at_fraction(rgb, -0.25, 2.5, 2, 1, read).unwrap();
+        // 3/8 of (100, 0, 0), the other three pixels are transparent
+        assert_eq!(image.pixel(0, 0), [101, 0, 0, 96]);
+        // 1/8 of (100, 0, 0), 3/8 of (200, 0, 0) and 3/8 of (0, 80, 0)
+        assert_eq!(image.pixel(1, 0), [101, 34, 0, 223]);
+    }
+
+    #[test]
+    fn whole_pixel_positions_are_read_unchanged() {
+        let rgb = [Some(0), Some(1), Some(2), None];
+        for (lx, x) in [(3.0, 3), (-2.0, -2), (2.999, 3), (3.001, 3)] {
+            let image = read_at_fraction(rgb, lx, 0.0, 1, 1, |rx, ry, w, h| {
+                assert_eq!((rx, ry, w, h), (x, 0, 1, 1));
+                Ok(RgbaImage::new(w, h))
+            });
+            assert!(image.is_ok());
+        }
+    }
+
+    #[test]
+    fn clears_pixels_outside_the_level() {
+        let filled = |lx, ly| {
+            let mut image = RgbaImage::new(3, 2);
+            image.data.fill(9);
+            clear_outside_level(&mut image, lx, ly, 2, 2);
+            image.data.chunks(4).map(|p| p[3]).collect::<Vec<_>>()
+        };
+        assert_eq!(filled(0, 0), [9, 9, 0, 9, 9, 0]);
+        assert_eq!(filled(-1, 1), [0, 9, 9, 0, 0, 0]);
+        assert_eq!(filled(5, 0), [0; 6]);
+        assert_eq!(filled(i64::MIN, 0), [0; 6]);
+        assert_eq!(filled(i64::MAX, 0), [0; 6]);
     }
 
     #[test]

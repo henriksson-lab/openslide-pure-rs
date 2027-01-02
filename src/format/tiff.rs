@@ -12,7 +12,6 @@ use crate::compressed::{
     CompressedTile, CompressedTileMode, Jpeg2000Container, JpegColorSpace, JpegPlaneInfo,
     JpegSubsampling, LossyCodec,
 };
-use crate::decode::compositor::RgbBlit;
 use crate::decode::{self, ImageFormat};
 use crate::error::{OpenSlideError, Result};
 use crate::format::SlideBackend;
@@ -1110,13 +1109,93 @@ pub(crate) fn open(path: &Path) -> Result<Box<dyn SlideBackend>> {
     Ok(Box::new(slide))
 }
 
-pub(crate) fn open_tiled(path: &Path) -> Result<Box<dyn SlideBackend>> {
+pub(crate) fn open_tiled(path: &Path) -> Result<GenericTiffSlide> {
     let tiff = TiffFile::open(path)?;
-    let slide = GenericTiffSlide::open_with_config(tiff, GenericTiffSlideConfig::default())?;
-    Ok(Box::new(slide))
+    GenericTiffSlide::open_with_config(tiff, GenericTiffSlideConfig::default())
 }
 
 impl GenericTiffSlide {
+    /// Replace the sizes and downsamples of the levels, for a format that
+    /// stores better ones outside the TIFF tags.
+    pub(crate) fn set_level_geometry(&mut self, dimensions: &[(u64, u64)], downsamples: &[f64]) {
+        for ((level, &(width, height)), &downsample) in
+            self.levels.iter_mut().zip(dimensions).zip(downsamples)
+        {
+            level.width = width;
+            level.height = height;
+            level.downsample = downsample;
+        }
+    }
+
+    /// Read a region whose position is in the pixels of the level.
+    fn read_level_rgba(
+        &self,
+        channels: [Option<u32>; 4],
+        lx: i64,
+        ly: i64,
+        level: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<RgbaImage> {
+        let level_data = self.level(level)?;
+        let mut output = RgbaImage::new(w, h);
+        let default_opaque_alpha = channels[3].is_none();
+        let (lx, ly) = (lx as f64, ly as f64);
+
+        let col_start = (lx / level_data.tile_width as f64).floor() as i64;
+        let col_end = ((lx + w as f64) / level_data.tile_width as f64).ceil() as i64;
+        let row_start = (ly / level_data.tile_height as f64).floor() as i64;
+        let row_end = ((ly + h as f64) / level_data.tile_height as f64).ceil() as i64;
+
+        let col_start = col_start.clamp(0, level_data.tiles_across as i64);
+        let col_end = col_end.clamp(0, level_data.tiles_across as i64);
+        let row_start = row_start.clamp(0, level_data.tiles_down as i64);
+        let row_end = row_end.clamp(0, level_data.tiles_down as i64);
+
+        for row in row_start..row_end {
+            for col in col_start..col_end {
+                let tile_no = row as u64 * level_data.tiles_across + col as u64;
+                if is_missing_tile(level_data, tile_no) {
+                    continue;
+                }
+                let tile_x = col as u64 * level_data.tile_width as u64;
+                let tile_y = row as u64 * level_data.tile_height as u64;
+                let visible_w = level_data.width.saturating_sub(tile_x);
+                let visible_h = level_data.height.saturating_sub(tile_y);
+                if visible_w == 0 || visible_h == 0 {
+                    continue;
+                }
+                let visible_w = visible_w.min(level_data.tile_width as u64) as u32;
+                let visible_h = visible_h.min(level_data.tile_height as u64) as u32;
+                let decoded = self.decode_tile(level, tile_no)?;
+
+                if channels == [Some(0), Some(1), Some(2), None] {
+                    blit_rgb_opaque_rgba(
+                        &decoded,
+                        visible_w,
+                        visible_h,
+                        &mut output,
+                        tile_x as f64 - lx,
+                        tile_y as f64 - ly,
+                    );
+                } else {
+                    blit_rgb_rgba(
+                        &decoded,
+                        channels,
+                        default_opaque_alpha,
+                        visible_w,
+                        visible_h,
+                        &mut output,
+                        tile_x as f64 - lx,
+                        tile_y as f64 - ly,
+                    );
+                }
+            }
+        }
+
+        Ok(output)
+    }
+
     #[cfg(test)]
     fn open(tiff: TiffFile) -> Result<Self> {
         Self::open_filtered(tiff, GenericTiffSlideConfig::default(), |_, _| true)
@@ -1835,13 +1914,16 @@ impl SlideBackend for GenericTiffSlide {
         for row in row_start..row_end {
             for col in col_start..col_end {
                 let tile_no = row as u64 * level_data.tiles_across + col as u64;
+                let tile_x = col as u64 * level_data.tile_width as u64;
+                let tile_y = row as u64 * level_data.tile_height as u64;
+                let visible_w = level_data.width.saturating_sub(tile_x);
+                let visible_h = level_data.height.saturating_sub(tile_y);
+                if visible_w == 0 || visible_h == 0 {
+                    continue;
+                }
+                let visible_w = visible_w.min(level_data.tile_width as u64) as u32;
+                let visible_h = visible_h.min(level_data.tile_height as u64) as u32;
                 let decoded = self.decode_tile(level, tile_no)?;
-                let tile_origin_x = col as f64 * level_data.tile_width as f64;
-                let tile_origin_y = row as f64 * level_data.tile_height as f64;
-                let visible_w = (level_data.width - col as u64 * level_data.tile_width as u64)
-                    .min(level_data.tile_width as u64) as u32;
-                let visible_h = (level_data.height - row as u64 * level_data.tile_height as u64)
-                    .min(level_data.tile_height as u64) as u32;
 
                 blit_rgb_channel(
                     &decoded,
@@ -1849,8 +1931,8 @@ impl SlideBackend for GenericTiffSlide {
                     visible_w,
                     visible_h,
                     &mut output,
-                    tile_origin_x - lx,
-                    tile_origin_y - ly,
+                    tile_x as f64 - lx,
+                    tile_y as f64 - ly,
                 );
             }
         }
@@ -1879,102 +1961,9 @@ impl SlideBackend for GenericTiffSlide {
         let level_data = self.level(level)?;
         let lx = x as f64 / level_data.downsample;
         let ly = y as f64 / level_data.downsample;
-        let mut output = RgbaImage::new(w, h);
-        let use_cairo_rgb = channels[0].is_some()
-            && channels[1].is_some()
-            && channels[2].is_some()
-            && tiff_level_needs_cairo_composition(level_data);
-        let default_opaque_alpha = channels[3].is_none();
-
-        let col_start = (lx / level_data.tile_width as f64).floor() as i64;
-        let col_end = ((lx + w as f64) / level_data.tile_width as f64).ceil() as i64;
-        let row_start = (ly / level_data.tile_height as f64).floor() as i64;
-        let row_end = ((ly + h as f64) / level_data.tile_height as f64).ceil() as i64;
-
-        let col_start = col_start.clamp(0, level_data.tiles_across as i64);
-        let col_end = col_end.clamp(0, level_data.tiles_across as i64);
-        let row_start = row_start.clamp(0, level_data.tiles_down as i64);
-        let row_end = row_end.clamp(0, level_data.tiles_down as i64);
-
-        if use_cairo_rgb {
-            for row in (row_start..row_end).rev() {
-                for col in (col_start..col_end).rev() {
-                    let tile_no = row as u64 * level_data.tiles_across + col as u64;
-                    if is_missing_tile(level_data, tile_no) {
-                        continue;
-                    }
-                    let decoded = self.decode_tile(level, tile_no)?;
-                    let tile_origin_x = col as f64 * level_data.tile_width as f64;
-                    let tile_origin_y = row as f64 * level_data.tile_height as f64;
-                    let visible_w = (level_data.width - col as u64 * level_data.tile_width as u64)
-                        .min(level_data.tile_width as u64)
-                        as u32;
-                    let visible_h = (level_data.height - row as u64 * level_data.tile_height as u64)
-                        .min(level_data.tile_height as u64)
-                        as u32;
-
-                    cairo_blit_rgb_rgba(
-                        &decoded,
-                        channels,
-                        visible_w,
-                        visible_h,
-                        &mut output,
-                        tile_origin_x - lx,
-                        tile_origin_y - ly,
-                    )?;
-                }
-            }
-            unpremultiply_rgba(&mut output);
-            if channels[3].is_none() {
-                for pixel in output.data.as_chunks_mut::<4>().0.iter_mut() {
-                    if pixel[3] != 0 {
-                        pixel[3] = 255;
-                    }
-                }
-            }
-        } else {
-            for row in row_start..row_end {
-                for col in col_start..col_end {
-                    let tile_no = row as u64 * level_data.tiles_across + col as u64;
-                    if is_missing_tile(level_data, tile_no) {
-                        continue;
-                    }
-                    let decoded = self.decode_tile(level, tile_no)?;
-                    let tile_origin_x = col as f64 * level_data.tile_width as f64;
-                    let tile_origin_y = row as f64 * level_data.tile_height as f64;
-                    let visible_w = (level_data.width - col as u64 * level_data.tile_width as u64)
-                        .min(level_data.tile_width as u64)
-                        as u32;
-                    let visible_h = (level_data.height - row as u64 * level_data.tile_height as u64)
-                        .min(level_data.tile_height as u64)
-                        as u32;
-
-                    if channels == [Some(0), Some(1), Some(2), None] {
-                        blit_rgb_opaque_rgba(
-                            &decoded,
-                            visible_w,
-                            visible_h,
-                            &mut output,
-                            tile_origin_x - lx,
-                            tile_origin_y - ly,
-                        );
-                    } else {
-                        blit_rgb_rgba(
-                            &decoded,
-                            channels,
-                            default_opaque_alpha,
-                            visible_w,
-                            visible_h,
-                            &mut output,
-                            tile_origin_x - lx,
-                            tile_origin_y - ly,
-                        );
-                    }
-                }
-            }
-        }
-
-        Ok(output)
+        decode::compositor::read_at_fraction(channels, lx, ly, w, h, |lx, ly, w, h| {
+            self.read_level_rgba(channels, lx, ly, level, w, h)
+        })
     }
 
     fn properties(&self) -> &HashMap<String, String> {
@@ -3859,54 +3848,6 @@ fn blit_rgb_opaque_rgba(
             let dst_base = (dst_y * dst.width as usize + dx as usize) * 4;
             dst.data[dst_base..dst_base + 3].copy_from_slice(&src.rgb[src_base..src_base + 3]);
             dst.data[dst_base + 3] = 255;
-        }
-    }
-}
-
-fn cairo_blit_rgb_rgba(
-    src: &CachedTile,
-    channels: [Option<u32>; 4],
-    visible_w: u32,
-    visible_h: u32,
-    dst: &mut RgbaImage,
-    dst_x: f64,
-    dst_y: f64,
-) -> Result<()> {
-    decode::compositor::blit_rgb_to_rgba(
-        &mut dst.data,
-        dst.width,
-        dst.height,
-        RgbBlit {
-            src_rgb: &src.rgb,
-            src_width: src.width,
-            src_height: src.height,
-            valid_width: visible_w.min(src.width),
-            valid_height: visible_h.min(src.height),
-            src_x: 0.0,
-            src_y: 0.0,
-            src_w: visible_w.min(src.width),
-            src_h: visible_h.min(src.height),
-            channels,
-            dst_x,
-            dst_y,
-        },
-    )
-    .map_err(|err| OpenSlideError::Decode(format!("TIFF tile blit failed: {err}")))
-}
-
-fn tiff_level_needs_cairo_composition(level: &TiffLevel) -> bool {
-    (level.downsample - level.downsample.round()).abs() > 1e-9
-}
-
-fn unpremultiply_rgba(image: &mut RgbaImage) {
-    for pixel in image.data.as_chunks_mut::<4>().0.iter_mut() {
-        let alpha = u32::from(pixel[3]);
-        if alpha == 0 || alpha == 255 {
-            continue;
-        }
-        for channel in &mut pixel[..3] {
-            let value = (u32::from(*channel) * 255) / alpha;
-            *channel = value.min(255) as u8;
         }
     }
 }
@@ -6247,6 +6188,34 @@ pub(crate) mod tests {
         let image = slide.read_region_rgba([Some(0), Some(1), Some(2), None], 0, 0, 0, 4, 2);
         fs::remove_file(path).unwrap();
         image
+    }
+
+    #[test]
+    fn region_between_two_pixels_keeps_partial_alpha_at_the_edge() {
+        let path = temp_path("between-pixels.tif");
+        let data = make_edge_tiff(PLANARCONFIG_CONTIG, COMPRESSION_NONE, |tile| tile.to_vec());
+        fs::write(&path, data).unwrap();
+        let mut slide = GenericTiffSlide::open(TiffFile::open(&path).unwrap()).unwrap();
+        slide.set_level_geometry(&[(3, 1)], &[2.0]);
+        let rgb = [Some(0), Some(1), Some(2), None];
+
+        // the pixels (1, 2, 3), (4, 5, 6) and (40, 50, 60) shifted by a half
+        let image = slide.read_region_rgba(rgb, -1, 0, 0, 5, 2).unwrap();
+        assert_eq!(image.pixel(0, 0)[3], 128);
+        assert_eq!(image.pixel(1, 0), [3, 4, 5, 255]);
+        assert_eq!(image.pixel(2, 0), [22, 28, 33, 255]);
+        assert_eq!(image.pixel(3, 0), [40, 50, 60, 128]);
+        assert_eq!(image.pixel(4, 0), [0; 4]);
+        assert!((0..5).all(|x| image.pixel(x, 1) == [0; 4]));
+
+        // a smaller level size clips the tiles, also a whole one
+        slide.set_level_geometry(&[(2, 1)], &[1.0]);
+        let image = slide.read_region_rgba(rgb, 1, 0, 0, 2, 1).unwrap();
+        assert_eq!(image.data, [4, 5, 6, 255, 0, 0, 0, 0]);
+        let gray = slide.read_region(0, 1, 0, 0, 2, 1).unwrap();
+        assert_eq!(gray.data, [4, 0]);
+
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -8,7 +8,6 @@ use crate::compressed::{
     LossyCodec,
 };
 use crate::decode;
-use crate::decode::compositor::RgbBlit;
 use crate::decode::ImageFormat;
 use crate::error::{OpenSlideError, Result};
 use crate::format::tiff::OpenslideHash;
@@ -685,137 +684,19 @@ impl SlideBackend for AperioSlide {
             }
         }
 
-        let level_index = level as usize;
-        let level = self
+        let downsample = self
             .levels
-            .get(level_index)
-            .ok_or_else(|| OpenSlideError::InvalidArgument(format!("Invalid level {}", level)))?;
-
-        let mut output = RgbaImage::new(w, h);
-        if w == 0 || h == 0 {
-            return Ok(output);
-        }
-        let use_cairo_rgb = channels[0].is_some()
-            && channels[1].is_some()
-            && channels[2].is_some()
-            && channels[3].is_none();
-        if channels[3].is_none() && !use_cairo_rgb {
-            for pixel in output.data.as_chunks_mut::<4>().0.iter_mut() {
-                pixel[3] = 255;
-            }
-        }
-
-        let lx = x as f64 / level.downsample;
-        let ly = y as f64 / level.downsample;
-        let start_col = floor_div(lx, level.tile_w as f64).max(0) as u64;
-        let start_row = floor_div(ly, level.tile_h as f64).max(0) as u64;
-        let end_col = ceil_div(lx + w as f64, level.tile_w as f64)
-            .max(0)
-            .min(level.tiles_across as i64) as u64;
-        let end_row = ceil_div(ly + h as f64, level.tile_h as f64)
-            .max(0)
-            .min(level.tiles_down as i64) as u64;
-
-        let mut tile_jobs = Vec::new();
-        for row in (start_row..end_row).rev() {
-            for col in (start_col..end_col).rev() {
-                let tile_index = row
-                    .checked_mul(level.tiles_across)
-                    .and_then(|v| v.checked_add(col))
-                    .and_then(|v| usize::try_from(v).ok())
-                    .ok_or_else(|| OpenSlideError::Format("Tile index overflow".into()))?;
-                tile_jobs.push((
-                    col,
-                    row,
-                    tile_index,
-                    col as f64 * level.tile_w as f64 - lx,
-                    row as f64 * level.tile_h as f64 - ly,
-                ));
-            }
-        }
-        if use_cairo_rgb && tile_jobs.len() > 1 {
-            let decoded_tiles = std::thread::scope(|scope| -> Result<Vec<_>> {
-                let mut handles = Vec::with_capacity(tile_jobs.len());
-                for &(_, _, tile_index, dst_x, dst_y) in &tile_jobs {
-                    handles.push(scope.spawn(move || -> Result<_> {
-                        let mut file = crate::util::_openslide_fopen(&self.path)?;
-                        let tile = self.read_tile_rgb(&mut file, level_index, level, tile_index)?;
-                        Ok((dst_x, dst_y, tile))
-                    }));
-                }
-
-                let mut decoded = Vec::with_capacity(handles.len());
-                for handle in handles {
-                    match handle.join() {
-                        Ok(result) => decoded.push(result?),
-                        Err(_) => {
-                            return Err(OpenSlideError::Decode(
-                                "Aperio tile worker panicked".into(),
-                            ));
-                        }
-                    }
-                }
-                Ok(decoded)
-            })?;
-
-            let mut file = crate::util::_openslide_fopen(&self.path)?;
-            for ((col, row, _, _, _), (dst_x, dst_y, tile)) in
-                tile_jobs.into_iter().zip(decoded_tiles)
-            {
-                if let Some(tile) = tile {
-                    cairo_blit_rgb_rgba(&tile, channels, &mut output, dst_x, dst_y)?;
-                } else {
-                    for (out_idx, ch_opt) in channels.iter().enumerate() {
-                        if let Some(channel) = ch_opt {
-                            let gray = self.read_tile_channel(
-                                &mut file,
-                                level_index,
-                                level,
-                                col,
-                                row,
-                                *channel,
-                            )?;
-                            blit_gray_into_rgba(&gray, out_idx, &mut output, dst_x, dst_y);
-                        }
-                    }
-                }
-            }
-        } else {
-            let mut file = crate::util::_openslide_fopen(&self.path)?;
-            for (col, row, tile_index, dst_x, dst_y) in tile_jobs {
-                if let Some(tile) = self.read_tile_rgb(&mut file, level_index, level, tile_index)? {
-                    if use_cairo_rgb {
-                        cairo_blit_rgb_rgba(&tile, channels, &mut output, dst_x, dst_y)?;
-                    } else {
-                        blit_rgb_rgba(&tile, channels, &mut output, dst_x, dst_y);
-                    }
-                } else {
-                    for (out_idx, ch_opt) in channels.iter().enumerate() {
-                        if let Some(channel) = ch_opt {
-                            let gray = self.read_tile_channel(
-                                &mut file,
-                                level_index,
-                                level,
-                                col,
-                                row,
-                                *channel,
-                            )?;
-                            blit_gray_into_rgba(&gray, out_idx, &mut output, dst_x, dst_y);
-                        }
-                    }
-                }
-            }
-        }
-        if channels[3].is_none() && use_cairo_rgb {
-            unpremultiply_rgba(&mut output);
-            for pixel in output.data.as_chunks_mut::<4>().0.iter_mut() {
-                if pixel[3] != 0 {
-                    pixel[3] = 255;
-                }
-            }
-        }
-
-        Ok(output)
+            .get(level as usize)
+            .ok_or_else(|| OpenSlideError::InvalidArgument(format!("Invalid level {}", level)))?
+            .downsample;
+        decode::compositor::read_at_fraction(
+            channels,
+            x as f64 / downsample,
+            y as f64 / downsample,
+            w,
+            h,
+            |lx, ly, w, h| self.read_level_rgba(channels, lx, ly, level, w, h),
+        )
     }
 
     fn properties(&self) -> &HashMap<String, String> {
@@ -958,6 +839,128 @@ fn aperio_compressed_modes(level: &AperioLevel) -> Vec<CompressedTileMode> {
 }
 
 impl AperioSlide {
+    /// Read a region whose position is in the pixels of the level.
+    fn read_level_rgba(
+        &self,
+        channels: [Option<u32>; 4],
+        lx: i64,
+        ly: i64,
+        level: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<RgbaImage> {
+        let level_index = level as usize;
+        let level = self
+            .levels
+            .get(level_index)
+            .ok_or_else(|| OpenSlideError::InvalidArgument(format!("Invalid level {}", level)))?;
+
+        let mut output = RgbaImage::new(w, h);
+        if w == 0 || h == 0 {
+            return Ok(output);
+        }
+        let (level_x, level_y) = (lx as f64, ly as f64);
+        let start_col = floor_div(level_x, level.tile_w as f64).max(0) as u64;
+        let start_row = floor_div(level_y, level.tile_h as f64).max(0) as u64;
+        let end_col = ceil_div(level_x + w as f64, level.tile_w as f64)
+            .max(0)
+            .min(level.tiles_across as i64) as u64;
+        let end_row = ceil_div(level_y + h as f64, level.tile_h as f64)
+            .max(0)
+            .min(level.tiles_down as i64) as u64;
+
+        let opaque = channels[3].is_none();
+        let mut tile_jobs = Vec::new();
+        for row in (start_row..end_row).rev() {
+            for col in (start_col..end_col).rev() {
+                let tile_index = row
+                    .checked_mul(level.tiles_across)
+                    .and_then(|v| v.checked_add(col))
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| OpenSlideError::Format("Tile index overflow".into()))?;
+                tile_jobs.push((
+                    col,
+                    row,
+                    tile_index,
+                    col as f64 * level.tile_w as f64 - level_x,
+                    row as f64 * level.tile_h as f64 - level_y,
+                ));
+            }
+        }
+        if channels[..3].iter().all(Option::is_some) && tile_jobs.len() > 1 {
+            let decoded_tiles = std::thread::scope(|scope| -> Result<Vec<_>> {
+                let mut handles = Vec::with_capacity(tile_jobs.len());
+                for &(_, _, tile_index, dst_x, dst_y) in &tile_jobs {
+                    handles.push(scope.spawn(move || -> Result<_> {
+                        let mut file = crate::util::_openslide_fopen(&self.path)?;
+                        let tile = self.read_tile_rgb(&mut file, level_index, level, tile_index)?;
+                        Ok((dst_x, dst_y, tile))
+                    }));
+                }
+
+                let mut decoded = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    match handle.join() {
+                        Ok(result) => decoded.push(result?),
+                        Err(_) => {
+                            return Err(OpenSlideError::Decode(
+                                "Aperio tile worker panicked".into(),
+                            ));
+                        }
+                    }
+                }
+                Ok(decoded)
+            })?;
+
+            let mut file = crate::util::_openslide_fopen(&self.path)?;
+            for ((col, row, _, _, _), (dst_x, dst_y, tile)) in
+                tile_jobs.into_iter().zip(decoded_tiles)
+            {
+                if let Some(tile) = tile {
+                    blit_rgb_rgba(&tile, channels, &mut output, dst_x, dst_y);
+                } else {
+                    for (out_idx, ch_opt) in channels.iter().enumerate() {
+                        if let Some(channel) = ch_opt {
+                            let gray = self.read_tile_channel(
+                                &mut file,
+                                level_index,
+                                level,
+                                col,
+                                row,
+                                *channel,
+                            )?;
+                            blit_gray_into_rgba(&gray, out_idx, opaque, &mut output, dst_x, dst_y);
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut file = crate::util::_openslide_fopen(&self.path)?;
+            for (col, row, tile_index, dst_x, dst_y) in tile_jobs {
+                if let Some(tile) = self.read_tile_rgb(&mut file, level_index, level, tile_index)? {
+                    blit_rgb_rgba(&tile, channels, &mut output, dst_x, dst_y);
+                } else {
+                    for (out_idx, ch_opt) in channels.iter().enumerate() {
+                        if let Some(channel) = ch_opt {
+                            let gray = self.read_tile_channel(
+                                &mut file,
+                                level_index,
+                                level,
+                                col,
+                                row,
+                                *channel,
+                            )?;
+                            blit_gray_into_rgba(&gray, out_idx, opaque, &mut output, dst_x, dst_y);
+                        }
+                    }
+                }
+            }
+        }
+
+        decode::compositor::clear_outside_level(&mut output, lx, ly, level.width, level.height);
+        Ok(output)
+    }
+
     fn read_tile_rgb(
         &self,
         file: &mut crate::util::OpenSlideFile,
@@ -3510,6 +3513,7 @@ fn blit_gray(src: &GrayImage, dst: &mut GrayImage, dst_x: f64, dst_y: f64) {
 fn blit_gray_into_rgba(
     src: &GrayImage,
     channel: usize,
+    opaque: bool,
     dst: &mut RgbaImage,
     dst_x: f64,
     dst_y: f64,
@@ -3532,8 +3536,11 @@ fn blit_gray_into_rgba(
     for y in 0..copy_h {
         for x in 0..copy_w {
             let src_idx = ((src_y0 + y) * src.width + src_x0 + x) as usize;
-            let dst_idx = (((dst_y0 + y) * dst.width + dst_x0 + x) * 4) as usize + channel;
-            dst.data[dst_idx] = src.data[src_idx];
+            let dst_idx = ((dst_y0 + y) * dst.width + dst_x0 + x) as usize * 4;
+            dst.data[dst_idx + channel] = src.data[src_idx];
+            if opaque {
+                dst.data[dst_idx + 3] = 255;
+            }
         }
     }
 }
@@ -3560,57 +3567,24 @@ fn blit_rgb_rgba(
         .saturating_sub(src_y0)
         .min(dst.height.saturating_sub(dst_y0));
 
+    if copy_w == 0 {
+        return;
+    }
+    let opaque = channels[3].is_none();
     for y in 0..copy_h {
-        for x in 0..copy_w {
-            let src_base = ((src_y0 + y) * src.width + src_x0 + x) as usize * 3;
-            let dst_base = ((dst_y0 + y) * dst.width + dst_x0 + x) as usize * 4;
-            for (out_idx, channel) in channels.iter().enumerate() {
+        let src_start = ((src_y0 + y) * src.width + src_x0) as usize;
+        let dst_start = ((dst_y0 + y) * dst.width + dst_x0) as usize;
+        let src_row = &src.rgb.as_chunks::<3>().0[src_start..src_start + copy_w as usize];
+        let dst_row = &mut dst.data.as_chunks_mut::<4>().0[dst_start..dst_start + copy_w as usize];
+        for (src_pixel, dst_pixel) in src_row.iter().zip(dst_row) {
+            for (value, channel) in dst_pixel.iter_mut().zip(channels) {
                 if let Some(channel) = channel {
-                    dst.data[dst_base + out_idx] = src.rgb[src_base + *channel as usize];
+                    *value = src_pixel[channel as usize];
                 }
             }
-        }
-    }
-}
-
-fn cairo_blit_rgb_rgba(
-    src: &RgbTile,
-    channels: [Option<u32>; 4],
-    dst: &mut RgbaImage,
-    dst_x: f64,
-    dst_y: f64,
-) -> Result<()> {
-    decode::compositor::blit_rgb_to_rgba_clipped_dst(
-        &mut dst.data,
-        dst.width,
-        dst.height,
-        RgbBlit {
-            src_rgb: &src.rgb,
-            src_width: src.width,
-            src_height: src.height,
-            valid_width: src.width,
-            valid_height: src.height,
-            src_x: 0.0,
-            src_y: 0.0,
-            src_w: src.width,
-            src_h: src.height,
-            channels,
-            dst_x,
-            dst_y,
-        },
-    )
-    .map_err(|err| OpenSlideError::Decode(format!("Aperio tile blit failed: {err}")))
-}
-
-fn unpremultiply_rgba(image: &mut RgbaImage) {
-    for pixel in image.data.as_chunks_mut::<4>().0.iter_mut() {
-        let alpha = u32::from(pixel[3]);
-        if alpha == 0 || alpha == 255 {
-            continue;
-        }
-        for channel in &mut pixel[..3] {
-            let value = (u32::from(*channel) * 255) / alpha;
-            *channel = value.min(255) as u8;
+            if opaque {
+                dst_pixel[3] = 255;
+            }
         }
     }
 }
@@ -4946,6 +4920,18 @@ mod tests {
         assert_eq!(red.data, vec![40, 70, 41, 71]);
         let blue = slide.read_region(2, 0, 1, 0, 3, 1).unwrap();
         assert_eq!(blue.data, vec![31, 61, 91]);
+
+        // the tile is larger than a level of 2x2 pixels
+        let mut slide = slide;
+        slide.levels[0].width = 2;
+        let rgb = [Some(0), Some(1), Some(2), None];
+        let image = slide.read_region_rgba(rgb, 1, 1, 0, 2, 2).unwrap();
+        assert_eq!(image.pixel(0, 0), [41, 51, 61, 255]);
+        assert_eq!(image.data[4..], [0; 12]);
+        // half a pixel to the right, the last pixel is half covered
+        slide.levels[0].downsample = 2.0;
+        let image = slide.read_region_rgba(rgb, 3, 0, 0, 1, 1).unwrap();
+        assert_eq!(image.pixel(0, 0)[3], 128);
 
         let _ = fs::remove_file(path);
     }

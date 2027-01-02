@@ -267,7 +267,12 @@ pub(crate) fn open(path: &Path) -> Result<Box<dyn SlideBackend>> {
 
     let delegate = if bif_tilemap.is_none() {
         match tiff::open_tiled(path) {
-            Ok(delegate) if delegate_matches(delegate.as_ref(), &levels) => Some(delegate),
+            Ok(mut delegate) if delegate_matches(&delegate, &levels) => {
+                let dimensions: Vec<_> = levels.iter().map(|l| (l.width, l.height)).collect();
+                let downsamples: Vec<_> = levels.iter().map(|l| l.downsample).collect();
+                delegate.set_level_geometry(&dimensions, &downsamples);
+                Some(Box::new(delegate) as Box<dyn SlideBackend>)
+            }
             Ok(_) => {
                 return Err(OpenSlideError::Format(
                     "Ventana generic TIFF delegate does not match parsed levels".into(),

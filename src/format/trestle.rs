@@ -1767,14 +1767,7 @@ impl SlideBackend for TrestleSlide {
         let use_cairo_rgb = channels[0].is_some()
             && channels[1].is_some()
             && channels[2].is_some()
-            && trestle_level_needs_cairo_composition(level_data);
-        if channels[3].is_none() {
-            if !use_cairo_rgb {
-                for pixel in output.data.as_chunks_mut::<4>().0.iter_mut() {
-                    pixel[3] = 255;
-                }
-            }
-        }
+            && (lx.fract() != 0.0 || ly.fract() != 0.0);
 
         let col_start = ((lx - level_data.tile_width as f64) / level_data.tile_advance_x)
             .floor()
@@ -3114,6 +3107,9 @@ fn blit_rgb_rgba(
                     dst.data[dst_base + out_idx] = src.rgb[src_base + *channel as usize];
                 }
             }
+            if channels[3].is_none() {
+                dst.data[dst_base + 3] = 255;
+            }
         }
     }
 }
@@ -3146,6 +3142,7 @@ fn blit_rgb_opaque_rgba(
             let src_base = (src_y * src.width as usize + col as usize) * 3;
             let dst_base = (dst_y * dst.width as usize + dx as usize) * 4;
             dst.data[dst_base..dst_base + 3].copy_from_slice(&src.rgb[src_base..src_base + 3]);
+            dst.data[dst_base + 3] = 255;
         }
     }
 }
@@ -3179,10 +3176,6 @@ fn cairo_blit_rgb_rgba(
         },
     )
     .map_err(|err| OpenSlideError::Decode(format!("Trestle tile blit failed: {err}")))
-}
-
-fn trestle_level_needs_cairo_composition(level: &TrestleLevel) -> bool {
-    (level.downsample - level.downsample.round()).abs() > 1e-9
 }
 
 fn unpremultiply_rgba(image: &mut RgbaImage) {
@@ -4339,6 +4332,22 @@ mod tests {
             "fractional Cairo composition should preserve partially covered alpha"
         );
 
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn whole_pixel_rgba_is_transparent_outside_the_slide() {
+        let path = temp_path("outside-trestle.bin");
+        fs::write(&path, [120, 80, 40].repeat(4)).unwrap();
+        let slide = trestle_test_slide(path.clone(), COMPRESSION_NONE, 2, 2);
+        for rgb in [
+            [Some(0), Some(1), Some(2), None],
+            [Some(0), None, None, None],
+        ] {
+            let image = slide.read_region_rgba(rgb, 1, 1, 0, 2, 2).unwrap();
+            assert_eq!([image.pixel(0, 0)[0], image.pixel(0, 0)[3]], [120, 255]);
+            assert_eq!(image.data[4..], [0; 12]);
+        }
         let _ = fs::remove_file(path);
     }
 

@@ -269,7 +269,6 @@ struct PhilipsTiffSlide {
     properties: HashMap<String, String>,
     level_dimensions: Vec<(u64, u64)>,
     level_downsamples: Vec<f64>,
-    inner_downsamples: Vec<f64>,
     associated_images: HashMap<String, AssociatedImage>,
 }
 
@@ -299,15 +298,16 @@ pub(crate) fn open(path: &Path) -> Result<Box<dyn SlideBackend>> {
     let (tiff_endian, tiff_directories) = read_tiff_directories(path)?;
     validate_philips_tiff_levels(tiff_endian, &tiff_directories)?;
 
-    let inner = tiff::open_tiled(path)?;
+    let mut inner = tiff::open_tiled(path)?;
     let mut properties = inner.properties().clone();
     properties.insert(properties::PROPERTY_VENDOR.into(), "philips".into());
     properties.remove("tiff.ImageDescription");
     add_xml_properties(&root, &mut properties);
     add_openslide_properties(&mut properties);
 
-    let (level_dimensions, level_downsamples, inner_downsamples) =
-        build_level_metadata(inner.as_ref(), &root, tiff_endian, &tiff_directories)?;
+    let (level_dimensions, level_downsamples) =
+        build_level_metadata(&inner, &root, tiff_endian, &tiff_directories)?;
+    inner.set_level_geometry(&level_dimensions, &level_downsamples);
     add_level_properties(&mut properties, &level_dimensions, &level_downsamples);
 
     let mut associated_images = read_tiff_associated_images(tiff_endian, &tiff_directories)?;
@@ -341,11 +341,10 @@ pub(crate) fn open(path: &Path) -> Result<Box<dyn SlideBackend>> {
 
     Ok(Box::new(PhilipsTiffSlide {
         path: path.to_path_buf(),
-        inner,
+        inner: Box::new(inner),
         properties,
         level_dimensions,
         level_downsamples,
-        inner_downsamples,
         associated_images,
     }))
 }
@@ -593,7 +592,7 @@ fn build_level_metadata(
     root: &XmlNode,
     endian: Endian,
     directories: &[FirstIfd],
-) -> Result<(Vec<(u64, u64)>, Vec<f64>, Vec<f64>)> {
+) -> Result<(Vec<(u64, u64)>, Vec<f64>)> {
     let mut dimensions = tiled_level_dimensions(endian, directories)?;
     let level_count = dimensions.len();
     let inner_level_count = inner.level_count() as usize;
@@ -601,16 +600,6 @@ fn build_level_metadata(
         return Err(OpenSlideError::Format(format!(
             "Philips TIFF has {level_count} tiled levels, but generic TIFF has {inner_level_count} levels"
         )));
-    }
-
-    let mut inner_downsamples = Vec::with_capacity(level_count);
-    for level in 0..level_count as u32 {
-        let _ = inner.level_dimensions(level).ok_or_else(|| {
-            OpenSlideError::Format(format!("Missing generic TIFF dimensions for level {level}"))
-        })?;
-        inner_downsamples.push(inner.level_downsample(level).ok_or_else(|| {
-            OpenSlideError::Format(format!("Missing generic TIFF downsample for level {level}"))
-        })?);
     }
 
     let spacings = pixel_spacings(root);
@@ -659,7 +648,7 @@ fn build_level_metadata(
         );
     }
 
-    Ok((dimensions, downsamples, inner_downsamples))
+    Ok((dimensions, downsamples))
 }
 
 fn tiled_level_dimensions(endian: Endian, directories: &[FirstIfd]) -> Result<Vec<(u64, u64)>> {
@@ -737,30 +726,19 @@ impl SlideBackend for PhilipsTiffSlide {
         w: u32,
         h: u32,
     ) -> Result<GrayImage> {
-        let idx = level as usize;
-        let philips_downsample = *self
-            .level_downsamples
-            .get(idx)
-            .ok_or_else(|| OpenSlideError::InvalidArgument(format!("Invalid level {level}")))?;
-        let inner_downsample = *self
-            .inner_downsamples
-            .get(idx)
-            .ok_or_else(|| OpenSlideError::InvalidArgument(format!("Invalid level {level}")))?;
-        let scale = inner_downsample / philips_downsample;
-        if !scale.is_finite() || scale <= 0.0 {
-            return Err(OpenSlideError::Format(format!(
-                "Invalid Philips downsample scale for level {level}"
-            )));
-        }
+        self.inner.read_region(channel, x, y, level, w, h)
+    }
 
-        self.inner.read_region(
-            channel,
-            (x as f64 * scale).round() as i64,
-            (y as f64 * scale).round() as i64,
-            level,
-            w,
-            h,
-        )
+    fn read_region_rgba(
+        &self,
+        channels: [Option<u32>; 4],
+        x: i64,
+        y: i64,
+        level: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<RgbaImage> {
+        self.inner.read_region_rgba(channels, x, y, level, w, h)
     }
 
     fn properties(&self) -> &HashMap<String, String> {
@@ -1551,7 +1529,6 @@ mod tests {
             properties: HashMap::new(),
             level_dimensions: vec![(1, 1)],
             level_downsamples: vec![1.0],
-            inner_downsamples: vec![1.0],
             associated_images: HashMap::new(),
         };
 
@@ -1638,6 +1615,14 @@ mod tests {
 
         let level1_red = slide.read_region(0, 2, 0, 1, 1, 1).unwrap();
         assert_eq!(level1_red.data, vec![220]);
+
+        let rgb = [Some(0), Some(1), Some(2), None];
+        let image = slide.read_region_rgba(rgb, 2, 0, 1, 2, 1).unwrap();
+        assert_eq!([image.pixel(0, 0)[0], image.pixel(0, 0)[3]], [220, 255]);
+        assert_eq!(image.pixel(1, 0), [0; 4]);
+        // half a pixel to the right, the last pixel is half covered
+        let image = slide.read_region_rgba(rgb, 3, 0, 1, 1, 1).unwrap();
+        assert_eq!([image.pixel(0, 0)[0], image.pixel(0, 0)[3]], [219, 128]);
 
         let _ = fs::remove_file(path);
     }
