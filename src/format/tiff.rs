@@ -1380,10 +1380,8 @@ impl GenericTiffSlide {
                                 actual_h,
                                 jpeg_color_space(level.photometric),
                             )?
-                        } else if level.photometric == PHOTOMETRIC_YCBCR {
-                            decode::decode_tiff_ycbcr_rgb_libjpeg(ImageFormat::Jpeg, &jpeg)?
                         } else {
-                            decode::decode_rgb_libjpeg(ImageFormat::Jpeg, &jpeg)?
+                            decode::decode_tiff_jpeg_rgb(&jpeg, level.photometric)?
                         };
                         CachedTile {
                             width,

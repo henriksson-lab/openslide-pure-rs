@@ -34,7 +34,7 @@
 )]
 
 use zune_core::log::debug;
-use zune_core::options::{DecoderOptions, JpegScale};
+use zune_core::options::DecoderOptions;
 
 use crate::decoder::IDCTPtr;
 use crate::idct::scalar::{idct_int, idct_int_1x1};
@@ -103,13 +103,13 @@ pub fn choose_idct_1x1_func(_: &DecoderOptions) -> IDCTPtr {
     idct_int_1x1
 }
 
-#[allow(dead_code)]
-pub fn choose_scaled_idct_func(scale: JpegScale, _options: &DecoderOptions) -> IDCTPtr {
-    match scale {
-        JpegScale::Full => choose_idct_func(_options),
-        JpegScale::Half => scalar::idct_int_scaled_4x4,
-        JpegScale::Quarter => scalar::idct_int_scaled_2x2,
-        JpegScale::Eighth => scalar::idct_int_scaled_1x1,
+/// Choose the IDCT that makes a block of `size` x `size` samples (1, 2, 4 or 8).
+pub fn choose_scaled_idct_func(size: usize, options: &DecoderOptions) -> IDCTPtr {
+    match size {
+        1 => scalar::idct_int_scaled_1x1,
+        2 => scalar::idct_int_scaled_2x2,
+        4 => scalar::idct_int_scaled_4x4,
+        _ => choose_idct_func(options),
     }
 }
 
@@ -209,46 +209,47 @@ mod tests {
         }
     }
 
+    /// The reduced transforms average: they must be close to the mean of the
+    /// pixels that they replace, unlike picking one pixel out of each square.
     #[test]
-    fn scaled_idct_matches_full_idct_sampling() {
+    fn scaled_idct_is_close_to_the_mean_of_the_full_idct() {
         let coeff = [
-            91, -21, 13, 4, -9, 2, 1, -1, 7, -5, 3, -2, 1, 0, 0, 0, -11, 8, -6, 4, -2, 1, 0, 0, 5,
-            -3, 2, -1, 0, 0, 0, 0, -4, 2, -1, 0, 0, 0, 0, 0, 3, -2, 1, 0, 0, 0, 0, 0, -2, 1, 0, 0,
-            0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+            291, -121, 23, 14, -9, 2, 1, -1, 97, -35, 13, -2, 1, 0, 0, 0, -31, 18, -6, 4, -2, 1, 0,
+            0, 15, -3, 2, -1, 0, 0, 0, 0, -4, 2, -1, 0, 0, 0, 0, 0, 3, -2, 1, 0, 0, 0, 0, 0, -2, 1,
+            0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
         ];
-
-        for (denominator, scale, scaled_idct) in [
-            (2, JpegScale::Half, scalar::idct_int_scaled_4x4 as IDCTPtr),
-            (
-                4,
-                JpegScale::Quarter,
-                scalar::idct_int_scaled_2x2 as IDCTPtr,
-            ),
-            (8, JpegScale::Eighth, scalar::idct_int_scaled_1x1 as IDCTPtr),
-        ] {
-            let mut full_coeff = coeff;
-            let mut full = [0_i16; 64];
-            scalar::idct_int(&mut full_coeff, &mut full, 8);
-
-            for candidate in [
-                scaled_idct,
-                choose_scaled_idct_func(scale, &DecoderOptions::new_safe()),
-            ] {
-                let mut scaled_coeff = coeff;
-                let mut scaled = [0_i16; 64];
-                candidate(&mut scaled_coeff, &mut scaled, 8);
-
-                let reduced = 8 / denominator;
-                for y in 0..reduced {
-                    for x in 0..reduced {
-                        assert_eq!(
-                            scaled[y * 8 + x],
-                            full[(y * denominator) * 8 + x * denominator],
-                            "scaled IDCT mismatch for denominator {denominator} at ({x},{y})"
-                        );
+        let mut full = [0_i16; 64];
+        scalar::idct_int(&mut coeff.clone(), &mut full, 8);
+        for size in [1, 2, 4] {
+            let step = 8 / size;
+            let mut scaled = [0_i16; 64];
+            let idct = choose_scaled_idct_func(size, &DecoderOptions::new_safe());
+            idct(&mut coeff.clone(), &mut scaled, 8);
+            for y in 0..size {
+                for x in 0..size {
+                    let mut sum = 0;
+                    for (dy, dx) in (0..step).flat_map(|dy| (0..step).map(move |dx| (dy, dx))) {
+                        sum += i32::from(full[(y * step + dy) * 8 + x * step + dx]);
                     }
+                    let mean = f64::from(sum) / (step * step) as f64;
+                    let value = f64::from(scaled[y * 8 + x]);
+                    assert!((value - mean).abs() < 2.0, "{size} ({x},{y}) {value} {mean}");
                 }
             }
         }
+    }
+
+    /// One horizontal frequency around the middle value 128.
+    #[test]
+    fn scaled_idct_of_one_horizontal_frequency() {
+        let mut coeff = [0_i32; 64];
+        coeff[1] = 400;
+        let mut out = [0_i16; 64];
+        scalar::idct_int_scaled_4x4(&mut coeff.clone(), &mut out, 8);
+        assert_eq!(out[..4], [192, 155, 101, 64]);
+        scalar::idct_int_scaled_2x2(&mut coeff.clone(), &mut out, 8);
+        assert_eq!(out[..2], [173, 83]);
+        scalar::idct_int_scaled_1x1(&mut coeff.clone(), &mut out, 8);
+        assert_eq!(out[0], 128);
     }
 }

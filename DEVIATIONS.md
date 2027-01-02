@@ -189,7 +189,7 @@ Only slides with both tables are affected.
 - Upstream: libjpeg, OpenJPEG and cairo
 - Here: pure Rust JPEG, JPEG 2000 and compositing
 
-Pixels differ slightly through rounding and the blending of edges with low alpha. A region that starts between two pixels of a level is interpolated with weights in steps of 1/128 pixel; cairo rounds differently, which changes a channel by at most 3. In the measurements in `README.md` the mean absolute difference per channel was below 1.0 for each test slide.
+Pixels differ slightly through rounding and the blending of edges with low alpha. A region that starts between two pixels of a level is interpolated with weights in steps of 1/128 pixel; cairo rounds differently, which changes a channel by at most 3. JPEG tiles with subsampled chroma (4:2:0 or 4:2:2) differ more, as the chroma is not interpolated across the borders of 16-pixel blocks: by at most 51 in a channel in the test slides, mostly at the columns next to such borders. Other JPEG and JPEG 2000 tiles differ by at most 4. In the measurements in `README.md` the mean absolute difference per channel was below 1.0 for each test slide.
 
 ### OPENSLIDE-D013: Single channels can be read
 - Reason: api
@@ -220,3 +220,11 @@ Pixels differ slightly through rounding and the blending of edges with low alpha
 - Output: none
 - Upstream: opens the slide; reading then fails
 - Here: error for a tile advance that is zero or negative
+
+### OPENSLIDE-D018: Some DICOM keywords are not exported as properties
+- Reason: unsupported
+- Output: content
+- Upstream: a property `dicom.<keyword>` for every attribute, named by the dictionary of libdicom
+- Here: only for attributes whose keyword is known to the port, which has no full DICOM dictionary
+
+The attributes that the port itself uses, and many common ones, are exported with the same names and values. In the test slides 56 keywords are missing, e.g. `PatientID`, `CodeMeaning` and `ImplementationClassUID`; as many of them are repeated in sequences, this is 33 to 123 properties for each slide. The port also exports `PerFrameFunctionalGroupsSequence`, which OpenSlide leaves out.

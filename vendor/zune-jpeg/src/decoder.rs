@@ -1604,7 +1604,6 @@ where
             && !self.is_arithmetic
             && !self.expects_dnl
             && !self.scan_decode_attempted
-            && self.restart_interval == 0
             && usize::from(self.num_scans) == self.components.len()
             && matches!(self.input_colorspace, ColorSpace::Luma | ColorSpace::YCbCr)
             && self.input_colorspace.num_components() == self.components.len()
@@ -2963,7 +2962,6 @@ where
             && !self.is_arithmetic
             && !self.expects_dnl
             && !self.scan_decode_attempted
-            && self.restart_interval == 0
             && usize::from(self.num_scans) == self.components.len()
             && matches!(self.input_colorspace, ColorSpace::Luma | ColorSpace::YCbCr)
             && self.input_colorspace.num_components() == self.components.len()

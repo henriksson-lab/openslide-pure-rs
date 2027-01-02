@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -6,9 +7,10 @@ use crate::compressed::{
     mode_allowed, CompressedBytes, CompressedExtractionConstraint, CompressedExtractionSupport,
     CompressedLevelInfo, CompressedTile, CompressedTileMode, JpegColorSpace, LossyCodec,
 };
+use crate::decode::compositor::RgbBlit;
 use crate::decode::{self, ImageFormat};
 use crate::error::{OpenSlideError, Result};
-use crate::format::{tiff::OpenslideHash, SlideBackend};
+use crate::format::{read_region_rgba_by_channel, tiff::OpenslideHash, SlideBackend};
 use crate::pixel::{GrayImage, RgbaImage};
 use crate::properties;
 use crate::util::_openslide_format_double as format_float;
@@ -396,6 +398,55 @@ impl ZeissSlide {
         })
     }
 
+    /// Blocks of the default view of a level, with those on top first.
+    ///
+    /// OpenSlide sorts by mosaic index, then from the bottom right to the top
+    /// left, and only draws where there is nothing yet.
+    fn level_blocks(
+        &self,
+        level: &ZeissLevel,
+        filter: impl Fn(&CziSubBlock) -> bool,
+    ) -> Vec<&CziSubBlock> {
+        let mut blocks: Vec<&CziSubBlock> = self
+            .subblocks
+            .iter()
+            .filter(|block| {
+                block.downsample as f64 == level.downsample
+                    && zeiss_block_is_default_view(block)
+                    && filter(block)
+            })
+            .collect();
+        blocks.sort_by_key(|block| (block.mosaic, Reverse(block.y), Reverse(block.x)));
+        blocks
+    }
+
+    fn read_subblock_rgb(&self, block: &CziSubBlock) -> Result<Vec<u8>> {
+        let raw = read_subblock_data_from_path(&self.path, block)?;
+        let pixels = block.width as usize * block.height as usize;
+        let decoded;
+        let data = match block.compression {
+            CZI_COMPRESSION_UNCOMPRESSED => &raw,
+            CZI_COMPRESSION_ZSTD0 | CZI_COMPRESSION_ZSTD1 => {
+                decoded = zstd_decode_all(block, &raw)?;
+                &decoded
+            }
+            _ => {
+                let mut rgb = vec![0; pixels * 3];
+                for channel in 0..3 {
+                    let gray = self.read_subblock_channel(block, channel)?;
+                    interleave_channel(&gray, block, channel, &mut rgb);
+                }
+                return Ok(rgb);
+            }
+        };
+        let mut rgb = vec![0; pixels * 3];
+        for channel in 0..3 {
+            let gray = decode_uncompressed_subblock_channel(block, data, channel)?;
+            interleave_channel(&gray, block, channel, &mut rgb);
+        }
+        Ok(rgb)
+    }
+
     fn read_subblock_channel(&self, block: &CziSubBlock, channel: u32) -> Result<GrayImage> {
         let raw = read_subblock_data_from_path(&self.path, block)?;
         match block.compression {
@@ -557,31 +608,28 @@ impl SlideBackend for ZeissSlide {
             .levels
             .get(level as usize)
             .ok_or_else(|| OpenSlideError::InvalidArgument(format!("Invalid level {}", level)))?;
-        let downsample = level_data.downsample.round().max(1.0) as u64;
         let lx = (x as f64 / level_data.downsample).round() as i64;
         let ly = (y as f64 / level_data.downsample).round() as i64;
+        let downsample = level_data.downsample as i32;
 
         let mut output = GrayImage::new(w, h);
-        let mut touched = false;
-        for block in self.subblocks.iter().filter(|block| {
-            block.downsample == downsample
-                && block.z == 0
-                && block.t == 0
-                && block.acquisition == 0
-                && block.angle == 0
-                && block.illumination == 0
-                && block.phase == 0
-                && block.rotation == 0
-                && block_matches_channel(block, channel)
-        }) {
-            let block_x = div_round_closest(block.x, downsample as i32) as i64;
-            let block_y = div_round_closest(block.y, downsample as i32) as i64;
+        let blocks = self.level_blocks(level_data, |block| block_matches_channel(block, channel));
+        // The first block is on top, so it is written last.
+        for block in blocks.iter().rev() {
+            let block_x = div_round_closest(block.x, downsample) as i64 - lx;
+            let block_y = div_round_closest(block.y, downsample) as i64 - ly;
+            if block_x >= i64::from(w)
+                || block_y >= i64::from(h)
+                || block_x + i64::from(block.width) <= 0
+                || block_y + i64::from(block.height) <= 0
+            {
+                continue;
+            }
             let src = self.read_subblock_channel(block, channel)?;
-            blit_gray_tile(&src, &mut output, block_x - lx, block_y - ly);
-            touched = true;
+            blit_gray_tile(&src, &mut output, block_x, block_y);
         }
 
-        if !touched {
+        if blocks.is_empty() {
             return Err(OpenSlideError::UnsupportedFormat(format!(
                 "Zeiss CZI has no readable subblocks for level {level}, channel {channel}; \
                  default view requires Z/T/B/V/I/H/R at index 0{}",
@@ -589,6 +637,64 @@ impl SlideBackend for ZeissSlide {
             )));
         }
 
+        Ok(output)
+    }
+
+    fn read_region_rgba(
+        &self,
+        channels: [Option<u32>; 4],
+        x: i64,
+        y: i64,
+        level: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<RgbaImage> {
+        let blocks = self
+            .levels
+            .get(level as usize)
+            .map(|level_data| self.level_blocks(level_data, |_| true))
+            .unwrap_or_default();
+        if channels != [Some(0), Some(1), Some(2), None]
+            || blocks.is_empty()
+            || !blocks.iter().all(|block| is_color_block(block))
+        {
+            return read_region_rgba_by_channel(self, channels, x, y, level, w, h);
+        }
+
+        let mut output = RgbaImage::new(w, h);
+        let downsample = self.levels[level as usize].downsample;
+        for block in blocks {
+            // Blocks can start between two pixels of the level.
+            let dst_x = f64::from(block.x) / downsample - x as f64 / downsample;
+            let dst_y = f64::from(block.y) / downsample - y as f64 / downsample;
+            if dst_x >= f64::from(w)
+                || dst_y >= f64::from(h)
+                || dst_x + f64::from(block.width) <= 0.0
+                || dst_y + f64::from(block.height) <= 0.0
+            {
+                continue;
+            }
+            decode::compositor::blit_rgb_to_rgba_clipped_dst(
+                &mut output.data,
+                w,
+                h,
+                RgbBlit {
+                    src_rgb: &self.read_subblock_rgb(block)?,
+                    src_width: block.width,
+                    src_height: block.height,
+                    valid_width: block.width,
+                    valid_height: block.height,
+                    src_x: 0.0,
+                    src_y: 0.0,
+                    src_w: block.width,
+                    src_h: block.height,
+                    channels,
+                    dst_x,
+                    dst_y,
+                },
+            )?;
+        }
+        decode::compositor::unpremultiply_rgba(&mut output);
         Ok(output)
     }
 
@@ -1456,11 +1562,29 @@ fn find_xml_attribute_value_start(tag: &str, attr: &str) -> Option<usize> {
     None
 }
 
-fn block_matches_channel(block: &CziSubBlock, channel: u32) -> bool {
-    if matches!(
+fn is_color_block(block: &CziSubBlock) -> bool {
+    matches!(
         block.pixel_type,
         CZI_PIXEL_BGR24 | CZI_PIXEL_BGR48 | CZI_PIXEL_BGR_FLOAT | CZI_PIXEL_BGRA32
-    ) {
+    )
+}
+
+/// Write a decoded channel, which may have other dimensions than the block.
+fn interleave_channel(gray: &GrayImage, block: &CziSubBlock, channel: u32, rgb: &mut [u8]) {
+    let (src_width, width) = (gray.width as usize, block.width as usize);
+    if src_width == 0 || width == 0 {
+        return;
+    }
+    let rows = gray.data.chunks_exact(src_width);
+    for (src, dst) in rows.zip(rgb.chunks_exact_mut(width * 3)) {
+        for (src, dst) in src.iter().zip(dst.as_chunks_mut::<3>().0) {
+            dst[channel as usize] = *src;
+        }
+    }
+}
+
+fn block_matches_channel(block: &CziSubBlock, channel: u32) -> bool {
+    if is_color_block(block) {
         channel < 3
     } else {
         block.channel.max(0) as u32 == channel
@@ -2715,6 +2839,50 @@ mod tests {
         assert_eq!(red.data, vec![10, 200]);
 
         let _ = fs::remove_file(path);
+    }
+
+    /// Two tiles at the same place: the lowest mosaic index is on top, and the
+    /// area without a tile is transparent.
+    #[test]
+    fn overlapping_tiles_are_drawn_in_mosaic_order() {
+        for (mosaic, expected) in [([0, 1], [10, 20, 30]), ([1, 0], [200, 210, 220])] {
+            let path = std::env::temp_dir().join(format!(
+                "openslide-rs-zeiss-overlap-{}-{}.czi",
+                mosaic[0],
+                std::process::id()
+            ));
+            let mut czi = make_two_scene_czi();
+            let entry_size = 32 + 4 * 20;
+            let entries = 544 + ZISRAW_SUBBLK_DIR_HDR_LEN as usize;
+            let subblock_len =
+                ZISRAW_SEGMENT_HDR_LEN as usize + ZISRAW_SUBBLK_MIN_DATA_LEN as usize + 3;
+            for (block, mosaic) in mosaic.into_iter().enumerate() {
+                let subblock = entries + entry_size * 2 + subblock_len * block;
+                for entry in [
+                    entries + entry_size * block,
+                    subblock + ZISRAW_SEGMENT_HDR_LEN as usize + 16,
+                ] {
+                    write_dimension(&mut czi, entry + 32, b"X", 0, 1, 1);
+                    write_dimension(&mut czi, entry + 72, b"M", mosaic, 1, 1);
+                }
+            }
+            fs::write(
+                &path,
+                add_test_metadata(czi, &minimal_test_metadata_xml(1, 1, 1)),
+            )
+            .unwrap();
+
+            let slide = ZeissSlide::open(&path).unwrap();
+            let image = slide
+                .read_region_rgba([Some(0), Some(1), Some(2), None], 0, 0, 0, 2, 1)
+                .unwrap();
+            let [r, g, b] = expected;
+            assert_eq!(image.data, [r, g, b, 255, 0, 0, 0, 0]);
+            let red = slide.read_region(0, 0, 0, 0, 2, 1).unwrap();
+            assert_eq!(red.data, [r, 0]);
+
+            let _ = fs::remove_file(path);
+        }
     }
 
     #[test]

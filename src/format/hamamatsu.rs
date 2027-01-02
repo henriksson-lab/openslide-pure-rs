@@ -328,6 +328,13 @@ struct NdpiLevel {
     mcu_starts: Option<Vec<u64>>,
 }
 
+impl NdpiLevel {
+    fn is_contiguous_jpeg(&self) -> bool {
+        matches!(self.compression, COMPRESSION_JPEG | COMPRESSION_OLD_JPEG)
+            && self.planar_config == PLANARCONFIG_CONTIG
+    }
+}
+
 #[derive(Debug)]
 enum AssociatedImage {
     WholeFile {
@@ -697,6 +704,26 @@ impl SlideBackend for HamamatsuSlide {
             .levels
             .get(level as usize)
             .ok_or_else(|| OpenSlideError::InvalidArgument(format!("Invalid level {}", level)))?;
+        // Levels at 1/2, 1/4 or 1/8 of a JPEG are averaged by the JPEG decoder,
+        // and NGR pixels are stored as colours.
+        let from_color = match &level_data.source {
+            LevelSource::Vms {
+                source_downsample, ..
+            } => level_data.downsample > source_downsample.max(1.0),
+            LevelSource::NdpiScaled(ndpi) => ndpi.is_contiguous_jpeg(),
+            LevelSource::VmuNgr { .. } => true,
+            _ => false,
+        };
+        if from_color {
+            let rgb = [Some(0), Some(1), Some(2), None];
+            let rgba = self.read_region_rgba(rgb, x, y, level, w, h)?;
+            let pixels = rgba.data.as_chunks::<4>().0.iter();
+            return Ok(GrayImage {
+                width: w,
+                height: h,
+                data: pixels.map(|pixel| pixel[channel as usize]).collect(),
+            });
+        }
         match &level_data.source {
             LevelSource::Vms {
                 image_files,
@@ -722,11 +749,9 @@ impl SlideBackend for HamamatsuSlide {
                 w,
                 h,
             ),
-            LevelSource::VmuNgr {
-                path,
-                start,
-                column_width,
-            } => read_vmu_region(path, *start, *column_width, level_data, channel, x, y, w, h),
+            LevelSource::VmuNgr { .. } => Err(OpenSlideError::Format(
+                "VMU NGR levels are read as colours".into(),
+            )),
             LevelSource::Ndpi(ndpi) => read_ndpi_region(ndpi, level_data, channel, x, y, w, h),
             LevelSource::NdpiScaled(ndpi) => {
                 read_scaled_ndpi_region(ndpi, level_data, channel, x, y, w, h)
@@ -800,18 +825,19 @@ impl SlideBackend for HamamatsuSlide {
                     h,
                 )
             }),
-            LevelSource::Ndpi(ndpi)
-                if matches!(ndpi.compression, COMPRESSION_JPEG | COMPRESSION_OLD_JPEG)
-                    && ndpi.planar_config == PLANARCONFIG_CONTIG =>
-            {
+            LevelSource::VmuNgr {
+                path,
+                start,
+                column_width,
+            } => read_at_fraction(channels, lx, ly, w, h, |lx, ly, w, h| {
+                read_vmu_region_rgba(path, *start, *column_width, level_data, lx, ly, w, h)
+            }),
+            LevelSource::Ndpi(ndpi) if ndpi.is_contiguous_jpeg() => {
                 read_at_fraction(channels, lx, ly, w, h, |lx, ly, w, h| {
                     read_ndpi_region_rgba(ndpi, level_data, lx, ly, w, h)
                 })
             }
-            LevelSource::NdpiScaled(ndpi)
-                if matches!(ndpi.compression, COMPRESSION_JPEG | COMPRESSION_OLD_JPEG)
-                    && ndpi.planar_config == PLANARCONFIG_CONTIG =>
-            {
+            LevelSource::NdpiScaled(ndpi) if ndpi.is_contiguous_jpeg() => {
                 read_at_fraction(channels, lx, ly, w, h, |lx, ly, w, h| {
                     read_scaled_ndpi_region_rgba(ndpi, level_data, lx, ly, w, h)
                 })
@@ -1767,7 +1793,9 @@ fn normalize_levels(mut levels: Vec<Level>) -> Result<Vec<Level>> {
             .last_mut()
             .filter(|last| last.width == level.width && last.height == level.height)
         {
-            if level_source_preference(&level.source) < level_source_preference(&last.source) {
+            // The level added last wins, as in create_scaled_jpeg_levels() of C:
+            // a stored level, or else the scaled copy of the smallest source.
+            if !matches!(level.source, LevelSource::Unsupported) {
                 *last = level;
             }
         } else {
@@ -1783,18 +1811,9 @@ fn normalize_levels(mut levels: Vec<Level>) -> Result<Vec<Level>> {
     for level in &mut levels {
         let ds_x = base.width as f64 / level.width as f64;
         let ds_y = base.height as f64 / level.height as f64;
-        level.downsample = ds_x.max(ds_y);
+        level.downsample = (ds_y + ds_x) / 2.0;
     }
     Ok(levels)
-}
-
-fn level_source_preference(source: &LevelSource) -> u8 {
-    match source {
-        LevelSource::Ndpi(_) => 0,
-        LevelSource::NdpiScaled(_) => 1,
-        LevelSource::Vms { .. } | LevelSource::VmuNgr { .. } => 1,
-        LevelSource::Unsupported => 2,
-    }
 }
 
 fn read_jpeg_dimensions_and_size(path: &Path) -> Result<(u64, u64, u64)> {
@@ -2605,7 +2624,8 @@ fn read_vms_region(
     }
 
     let source_downsample = source_downsample.max(1.0);
-    let relative_downsample = (level.downsample / source_downsample).max(1.0);
+    // 1, 2, 4 or 8; the quotient is inexact if the size was not divisible.
+    let relative_downsample = (level.downsample / source_downsample).round().max(1.0);
     let source_downsample = (level.downsample / relative_downsample).max(1.0);
     let view_x = x as f64 / source_downsample;
     let view_y = y as f64 / source_downsample;
@@ -3085,7 +3105,8 @@ fn read_vms_region_rgba(
     }
 
     let source_downsample = source_downsample.max(1.0);
-    let relative_downsample = (level.downsample / source_downsample).max(1.0);
+    // 1, 2, 4 or 8; the quotient is inexact if the size was not divisible.
+    let relative_downsample = (level.downsample / source_downsample).round().max(1.0);
     let view_x = lx as f64 * relative_downsample;
     let view_y = ly as f64 * relative_downsample;
     let full_w = w as f64 * relative_downsample;
@@ -3205,7 +3226,7 @@ fn read_vms_region_rgba(
                     relative_downsample,
                     out_w,
                     out_h,
-                    false,
+                    true,
                 )?;
                 blit_rgb_visible(
                     &rgb,
@@ -3222,18 +3243,17 @@ fn read_vms_region_rgba(
     Ok(output)
 }
 
-fn read_vmu_region(
+fn read_vmu_region_rgba(
     path: &Path,
     start: u64,
     column_width: u64,
     level: &Level,
-    channel: u32,
     x: i64,
     y: i64,
     w: u32,
     h: u32,
-) -> Result<GrayImage> {
-    let mut output = GrayImage::new(w, h);
+) -> Result<RgbaImage> {
+    let mut output = RgbaImage::new(w, h);
     if w == 0 || h == 0 {
         return Ok(output);
     }
@@ -3270,13 +3290,15 @@ fn read_vmu_region(
         return Ok(output);
     }
 
-    let ch = channel.min(2) as u64;
-    for src_y in src_y0..src_y1 {
-        for src_x in src_x0..src_x1 {
-            let column = src_x / column_width;
-            let local_x = src_x % column_width;
-            let offset =
-                start + column * bytes_per_column + src_y * column_width * 6 + local_x * 6 + ch * 2;
+    let mut samples = Vec::new();
+    for column in src_x0 / column_width..src_x1.div_ceil(column_width) {
+        let column_x = column * column_width;
+        let x0 = src_x0.max(column_x);
+        let x1 = src_x1.min(column_x + column_width);
+        samples.resize((x1 - x0) as usize * 6, 0);
+        for src_y in src_y0..src_y1 {
+            let pixel = src_y * column_width + x0 - column_x;
+            let offset = start + column * bytes_per_column + pixel * 6;
             let offset = i64::try_from(offset).map_err(|_| {
                 OpenSlideError::Format(format!(
                     "VMU NGR pixel offset does not fit OpenSlide seek: offset={offset}"
@@ -3287,11 +3309,17 @@ fn read_vmu_region(
                 offset,
                 crate::util::OpenSlideSeekWhence::Set,
             )?;
-            let mut bytes = [0u8; 2];
-            crate::util::_openslide_fread_exact(&mut file, &mut bytes)?;
-            let dst_x = (src_x as i64 - x) as u32;
-            let dst_y = (src_y as i64 - y) as u32;
-            output.data[(dst_y * w + dst_x) as usize] = (u16::from_le_bytes(bytes) >> 4) as u8;
+            crate::util::_openslide_fread_exact(&mut file, &mut samples)?;
+            let dst_x = (x0 as i64 - x) as usize;
+            let dst_y = (src_y as i64 - y) as usize;
+            let dst = &mut output.data[(dst_y * w as usize + dst_x) * 4..];
+            let pixels = samples.as_chunks::<6>().0;
+            for (src, dst) in pixels.iter().zip(dst.as_chunks_mut::<4>().0) {
+                for (src, dst) in src.as_chunks::<2>().0.iter().zip(dst.iter_mut()) {
+                    *dst = (u16::from_le_bytes(*src) >> 4) as u8;
+                }
+                dst[3] = 255;
+            }
         }
     }
     Ok(output)
@@ -5857,7 +5885,7 @@ mod tests {
         assert_eq!(slide.level_dimensions(5), Some((4, 4)));
         assert_eq!(slide.level_dimensions(6), Some((2, 2)));
         assert_eq!(slide.level_downsample(1), Some(2.0));
-        assert_eq!(slide.level_downsample(6), Some(70.0));
+        assert_eq!(slide.level_downsample(6), Some(60.0));
     }
 
     #[test]
@@ -5989,6 +6017,38 @@ mod tests {
         let slide = OpenSlide::open(&vmu).unwrap();
         let red = slide.read_region(0, 0, 0, 0, 4, 1).unwrap();
         assert_eq!(red.data, vec![16, 16, 64, 64]);
+    }
+
+    #[test]
+    fn vmu_positions_are_scaled_and_interpolated() {
+        let dir = unique_temp_dir("hamamatsu-vmu-positions");
+        fs::create_dir_all(&dir).unwrap();
+        let vmu = dir.join("slide.vmu");
+        let mut map = ngr_header(4, 1, 4);
+        for x in 0..4_u16 {
+            map.extend_from_slice(&[(x << 8).to_le_bytes(); 3].concat());
+        }
+        fs::write(dir.join("level0.l0"), ngr_image(8, 2, 8, &[9; 3])).unwrap();
+        fs::write(dir.join("level1.l1"), map).unwrap();
+        fs::write(
+            &vmu,
+            "[Uncompressed Virtual Microscope Specimen]\nImageFile=level0.l0\nMapFile=level1.l1\nBitsPerPixel=36\nPixelOrder=RGB\n",
+        )
+        .unwrap();
+        let slide = OpenSlide::open(&vmu).unwrap();
+        let rgb = [Some(0), Some(1), Some(2), None];
+
+        // Position 4 of level 0 is pixel 2 of level 1; outside is transparent.
+        let image = slide.read_region_rgba(rgb, 4, 0, 1, 3, 1).unwrap();
+        assert_eq!(image.data, [32, 32, 32, 255, 48, 48, 48, 255, 0, 0, 0, 0]);
+        assert_eq!(
+            slide.read_region(0, 4, 0, 1, 3, 1).unwrap().data,
+            [32, 48, 0]
+        );
+        // Halfway between the pixels 1 and 2.
+        let image = slide.read_region_rgba(rgb, 3, 0, 1, 1, 1).unwrap();
+        assert_eq!(image.data, [24, 24, 24, 255]);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -6354,6 +6414,28 @@ mod tests {
         assert_eq!(slide.level_dimensions(2), Some((50, 25)));
         assert_eq!(slide.level_downsample(1), Some(2.0));
         assert_eq!(slide.level_downsample(2), Some(4.0));
+    }
+
+    /// Of two levels with the same size, OpenSlide reads from the one added last.
+    #[test]
+    fn last_added_level_wins() {
+        let level = |width, start| Level {
+            width,
+            height: width,
+            downsample: 1.0,
+            source: LevelSource::VmuNgr {
+                path: PathBuf::new(),
+                start,
+                column_width: 1,
+            },
+        };
+        let levels = normalize_levels(vec![level(8, 0), level(4, 1), level(4, 2)]).unwrap();
+        assert_eq!(levels.len(), 2);
+        assert_eq!(levels[1].downsample, 2.0);
+        assert!(matches!(
+            levels[1].source,
+            LevelSource::VmuNgr { start: 2, .. }
+        ));
     }
 
     #[test]

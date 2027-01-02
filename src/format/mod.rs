@@ -74,26 +74,7 @@ pub(crate) trait SlideBackend: Send + Sync {
         w: u32,
         h: u32,
     ) -> Result<RgbaImage> {
-        let size = w as usize * h as usize;
-        let mut rgba = vec![0u8; size * 4];
-        if channels[3].is_none() {
-            for pixel in rgba.as_chunks_mut::<4>().0.iter_mut() {
-                pixel[3] = 255;
-            }
-        }
-
-        for (out_idx, ch_opt) in channels.iter().enumerate() {
-            if let Some(ch) = ch_opt {
-                let gray = self.read_region(*ch, x, y, level, w, h)?;
-                for i in 0..size {
-                    if i < gray.data.len() {
-                        rgba[i * 4 + out_idx] = gray.data[i];
-                    }
-                }
-            }
-        }
-
-        RgbaImage::from_rgba(w, h, rgba)
+        read_region_rgba_by_channel(self, channels, x, y, level, w, h)
     }
     fn properties(&self) -> &HashMap<String, String>;
     fn associated_image_names(&self) -> Vec<&str>;
@@ -124,6 +105,40 @@ pub(crate) trait SlideBackend: Send + Sync {
     fn debug_grid_bounds(&self, _channel: u32, _level: u32) -> Option<(f64, f64, f64, f64)> {
         None
     }
+}
+
+/// Read each channel on its own and put them together; opaque everywhere
+/// unless a channel is given for alpha.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_region_rgba_by_channel<S: SlideBackend + ?Sized>(
+    slide: &S,
+    channels: [Option<u32>; 4],
+    x: i64,
+    y: i64,
+    level: u32,
+    w: u32,
+    h: u32,
+) -> Result<RgbaImage> {
+    let size = w as usize * h as usize;
+    let mut rgba = vec![0u8; size * 4];
+    if channels[3].is_none() {
+        for pixel in rgba.as_chunks_mut::<4>().0.iter_mut() {
+            pixel[3] = 255;
+        }
+    }
+
+    for (out_idx, ch_opt) in channels.iter().enumerate() {
+        if let Some(ch) = ch_opt {
+            let gray = slide.read_region(*ch, x, y, level, w, h)?;
+            for i in 0..size {
+                if i < gray.data.len() {
+                    rgba[i * 4 + out_idx] = gray.data[i];
+                }
+            }
+        }
+    }
+
+    RgbaImage::from_rgba(w, h, rgba)
 }
 
 /// Try to detect and open a slide file, returning the appropriate backend.

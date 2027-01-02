@@ -13,7 +13,7 @@ pub enum ImageFormat {
     Bmp,
 }
 
-use crate::error::Result;
+use crate::error::{OpenSlideError, Result};
 use crate::pixel::{GrayImage, RgbaImage};
 use std::path::Path;
 
@@ -156,6 +156,109 @@ pub fn decode_tiff_ycbcr_rgb_libjpeg(
         ImageFormat::Jpeg => jpeg::decode_jpeg_tiff_ycbcr_rgb_libjpeg(data),
         _ => decode_rgb(format, data),
     }
+}
+
+/// Decode a complete JPEG stream of a TIFF strip or tile.
+///
+/// As in OpenSlide and libtiff, the photometric tag of the directory decides
+/// whether the samples are YCbCr or RGB, not the markers of the JPEG stream.
+pub(crate) fn decode_tiff_jpeg_rgb(data: &[u8], photometric: u16) -> Result<(Vec<u8>, u32, u32)> {
+    const PHOTOMETRIC_RGB: u16 = 2;
+    const PHOTOMETRIC_YCBCR: u16 = 6;
+    match photometric {
+        PHOTOMETRIC_RGB => jpeg::decode_jpeg_tiff_rgb_libjpeg(data),
+        PHOTOMETRIC_YCBCR => jpeg::decode_jpeg_tiff_ycbcr_rgb_libjpeg(data),
+        _ => jpeg::decode_jpeg_rgb_libjpeg(data),
+    }
+}
+
+/// As [`decode_tiff_jpeg_rgb`], as an opaque RGBA image.
+pub(crate) fn decode_tiff_jpeg_rgba(data: &[u8], photometric: u16) -> Result<RgbaImage> {
+    let (rgb, width, height) = decode_tiff_jpeg_rgb(data, photometric)?;
+    RgbaImage::from_rgba(width, height, jpeg::rgb_to_rgba(&rgb, width, height))
+}
+
+/// Read a whole JPEG compressed TIFF directory, in strips or in tiles.
+///
+/// Returns `None` if the directory is not JPEG compressed with interleaved
+/// 8-bit gray, RGB or YCbCr samples.
+pub(crate) fn read_tiff_jpeg_directory(path: &Path, dir_index: usize) -> Result<Option<RgbaImage>> {
+    use ::tiff::decoder::ChunkType;
+    use ::tiff::tags::Tag;
+
+    let tiff_err = |err: ::tiff::TiffError| OpenSlideError::Decode(format!("TIFF read: {err}"));
+    let file = crate::util::_openslide_fopen_std(path)?;
+    let mut decoder = ::tiff::decoder::Decoder::new(file).map_err(tiff_err)?;
+    decoder.seek_to_image(dir_index).map_err(tiff_err)?;
+    let mut tag = |tag| decoder.find_tag_unsigned::<u16>(tag).map_err(tiff_err);
+    const COMPRESSION_JPEG: u16 = 7;
+    let photometric = tag(Tag::PhotometricInterpretation)?.unwrap_or(0);
+    let samples = tag(Tag::SamplesPerPixel)?.unwrap_or(1);
+    if tag(Tag::Compression)? != Some(COMPRESSION_JPEG)
+        || tag(Tag::PlanarConfiguration)?.unwrap_or(1) != 1
+        || !matches!((photometric, samples), (1, 1) | (2, 3) | (6, 3))
+    {
+        return Ok(None);
+    }
+    let bits = decoder
+        .find_tag_unsigned_vec::<u16>(Tag::BitsPerSample)
+        .map_err(tiff_err)?;
+    if bits.is_none_or(|bits| bits.iter().any(|&bits| bits != 8)) {
+        return Ok(None);
+    }
+    let tables = match decoder.find_tag(Tag::JPEGTables).map_err(tiff_err)? {
+        Some(value) => Some(value.into_u8_vec().map_err(tiff_err)?),
+        None => None,
+    };
+    let (offsets, byte_counts) = match decoder.get_chunk_type() {
+        ChunkType::Strip => (Tag::StripOffsets, Tag::StripByteCounts),
+        ChunkType::Tile => (Tag::TileOffsets, Tag::TileByteCounts),
+    };
+    let offsets = decoder.get_tag_u64_vec(offsets).map_err(tiff_err)?;
+    let byte_counts = decoder.get_tag_u64_vec(byte_counts).map_err(tiff_err)?;
+    let (width, height) = decoder.dimensions().map_err(tiff_err)?;
+    let (chunk_w, chunk_h) = decoder.chunk_dimensions();
+    crate::util::check_decoded_size(width, height)?;
+    if chunk_w == 0 || chunk_h == 0 {
+        return Err(OpenSlideError::Format("Empty TIFF strip or tile".into()));
+    }
+
+    let across = width.div_ceil(chunk_w) as usize;
+    let count = across * height.div_ceil(chunk_h) as usize;
+    if offsets.len() < count || byte_counts.len() < count {
+        return Err(OpenSlideError::Format(
+            "TIFF strip or tile table is too short".into(),
+        ));
+    }
+    let mut image = RgbaImage::new(width, height);
+    for (index, (&offset, &byte_count)) in offsets.iter().zip(&byte_counts).take(count).enumerate()
+    {
+        if byte_count == 0 {
+            continue;
+        }
+        let data = crate::util::read_file_range(path, offset, byte_count)?;
+        let (rgb, w, h) = match tables.as_deref().filter(|tables| !tables.is_empty()) {
+            Some(tables) => {
+                decode_tiff_jpeg_rgb(&jpeg::merge_tiff_jpeg_tables(tables, &data)?, photometric)?
+            }
+            None => decode_tiff_jpeg_rgb(&data, photometric)?,
+        };
+        let x = (index % across) as u32 * chunk_w;
+        let y = (index / across) as u32 * chunk_h;
+        let copied_w = w.min(chunk_w).min(width - x) as usize;
+        for row in 0..h.min(chunk_h).min(height - y) {
+            let src = row as usize * w as usize * 3;
+            let dst = ((y + row) as usize * width as usize + x as usize) * 4;
+            let src = &rgb[src..src + copied_w * 3];
+            let dst = &mut image.data[dst..dst + copied_w * 4];
+            let src = src.as_chunks::<3>().0;
+            for (src, dst) in src.iter().zip(dst.as_chunks_mut::<4>().0) {
+                dst[..3].copy_from_slice(src);
+                dst[3] = 255;
+            }
+        }
+    }
+    Ok(Some(image))
 }
 
 pub fn decode_rgb_region(
@@ -453,6 +556,81 @@ mod tests {
     use super::*;
     #[cfg(not(feature = "jpegxr"))]
     use crate::error::OpenSlideError;
+
+    /// A TIFF file with one JPEG compressed pixel, as a strip or a tile.
+    fn one_pixel_jpeg_tiff(photometric: u32, tiled: bool) -> Vec<u8> {
+        let jpeg = jpeg::tests::ONE_PIXEL_JPEG;
+        const SHORT: u16 = 3;
+        const LONG: u16 = 4;
+        let data_offset = 200;
+        let mut entries = vec![
+            (256u16, SHORT, 1u32, 1u32),
+            (257, SHORT, 1, 1),
+            (258, SHORT, 3, 190),
+            (259, SHORT, 1, 7),
+            (262, SHORT, 1, photometric),
+        ];
+        if tiled {
+            entries.push((277, SHORT, 1, 3));
+            entries.push((322, LONG, 1, 1));
+            entries.push((323, LONG, 1, 1));
+            entries.push((324, LONG, 1, data_offset));
+            entries.push((325, LONG, 1, jpeg.len() as u32));
+        } else {
+            entries.push((273, LONG, 1, data_offset));
+            entries.push((277, SHORT, 1, 3));
+            entries.push((278, LONG, 1, 1));
+            entries.push((279, LONG, 1, jpeg.len() as u32));
+        }
+        let mut tiff = b"II\x2a\0\x08\0\0\0".to_vec();
+        tiff.extend((entries.len() as u16).to_le_bytes());
+        for (tag, field_type, count, value) in entries {
+            tiff.extend(tag.to_le_bytes());
+            tiff.extend(field_type.to_le_bytes());
+            tiff.extend(count.to_le_bytes());
+            tiff.extend(value.to_le_bytes());
+        }
+        tiff.resize(190, 0);
+        tiff.extend([8, 0, 8, 0, 8, 0]);
+        tiff.resize(data_offset as usize, 0);
+        tiff.extend(jpeg);
+        tiff
+    }
+
+    /// The component names in the JPEG say RGB; only the TIFF tag counts.
+    #[test]
+    fn tiff_photometric_decides_the_jpeg_colour_space() {
+        let samples = jpeg::decode_jpeg_tiff_rgb_libjpeg(jpeg::tests::ONE_PIXEL_JPEG)
+            .unwrap()
+            .0;
+        let [y, cb, cr] = [0, 1, 2].map(|i| f64::from(samples[i]));
+        let converted = [
+            y + 1.402 * (cr - 128.0),
+            y - 0.344_136 * (cb - 128.0) - 0.714_136 * (cr - 128.0),
+            y + 1.772 * (cb - 128.0),
+        ];
+        let plain = [y, cb, cr];
+        for (photometric, tiled, expected) in [
+            (2, false, plain),
+            (2, true, plain),
+            (6, false, converted),
+            (6, true, converted),
+        ] {
+            let path = std::env::temp_dir().join(format!(
+                "openslide-rs-photometric-{photometric}-{tiled}-{}.tif",
+                std::process::id()
+            ));
+            std::fs::write(&path, one_pixel_jpeg_tiff(photometric, tiled)).unwrap();
+            let image = read_tiff_jpeg_directory(&path, 0).unwrap().unwrap();
+            let _ = std::fs::remove_file(path);
+            assert_eq!((image.width, image.height, image.data[3]), (1, 1, 255));
+            for (value, expected) in image.data.iter().zip(expected) {
+                let difference = f64::from(*value) - expected.clamp(0.0, 255.0);
+                assert!(difference.abs() <= 1.0, "{:?}", image.data);
+            }
+        }
+        assert_ne!(plain, converted);
+    }
 
     struct StubJpegXrDecoder;
 

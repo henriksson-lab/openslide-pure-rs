@@ -1375,7 +1375,7 @@ impl SlideBackend for MiraxSlide {
                     tile_origin_y - ly,
                 )?;
             }
-            unpremultiply_rgba(&mut output);
+            decode::compositor::unpremultiply_rgba(&mut output);
             return Ok(output);
         }
 
@@ -1677,19 +1677,6 @@ fn cairo_blit_rgb_rgba(
         },
     )
     .map_err(|err| OpenSlideError::Decode(format!("Mirax tile blit failed: {err}")))
-}
-
-fn unpremultiply_rgba(image: &mut RgbaImage) {
-    for pixel in image.data.as_chunks_mut::<4>().0.iter_mut() {
-        let alpha = u32::from(pixel[3]);
-        if alpha == 0 || alpha == 255 {
-            continue;
-        }
-        for channel in &mut pixel[..3] {
-            let value = (u32::from(*channel) * 255) / alpha;
-            *channel = value.min(255) as u8;
-        }
-    }
 }
 
 fn format_mirax_background_color(fill: u32) -> String {

@@ -7,6 +7,7 @@ trying to [address long-standing problems with this format](https://www.openmicr
 Fix yet to be contributed upstream (more testing needed)
 
 * 2027-01-02: Regions that start between two pixels of a level are interpolated, and pixels outside the slide are transparent, as in OpenSlide (TIFF-based, NDPI/VMS and DICOM slides); DICOM files that are also TIFF open as DICOM unless named `.tif`/`.tiff`
+* 2027-01-02: Closer to OpenSlide: colours of JPEG images in TIFF files follow the TIFF tag, reduced NDPI/VMS levels are averaged, DICOM properties keep the text in the file, and Zeiss, Sakura and VMU slides are transparent outside of the tiles
 * 2027-01-02: Tiles at the right and bottom edge of TIFF slides: fixed errors (JPEG 2000, LZW) and shifted rows (uncompressed)
 * 2027-01-02: Region properties of Ventana slides give where the areas are drawn (differs from OpenSlide); sizes and counts in damaged files are checked before allocating
 * 2026-08-31: Fixes to Mirax reader

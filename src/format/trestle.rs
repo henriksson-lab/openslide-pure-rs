@@ -1179,10 +1179,8 @@ impl TrestleSlide {
                                 level.tile_height,
                                 jpeg_color_space(level.photometric),
                             )?
-                        } else if level.photometric == PHOTOMETRIC_YCBCR {
-                            decode::decode_tiff_ycbcr_rgb_libjpeg(ImageFormat::Jpeg, &jpeg)?
                         } else {
-                            decode::decode_rgb_libjpeg(ImageFormat::Jpeg, &jpeg)?
+                            decode::decode_tiff_jpeg_rgb(&jpeg, level.photometric)?
                         };
                     CachedTile {
                         width,
@@ -1852,7 +1850,7 @@ impl SlideBackend for TrestleSlide {
         }
 
         if use_cairo_rgb {
-            unpremultiply_rgba(&mut output);
+            decode::compositor::unpremultiply_rgba(&mut output);
         }
 
         Ok(output)
@@ -3176,19 +3174,6 @@ fn cairo_blit_rgb_rgba(
         },
     )
     .map_err(|err| OpenSlideError::Decode(format!("Trestle tile blit failed: {err}")))
-}
-
-fn unpremultiply_rgba(image: &mut RgbaImage) {
-    for pixel in image.data.as_chunks_mut::<4>().0.iter_mut() {
-        let alpha = u32::from(pixel[3]);
-        if alpha == 0 || alpha == 255 {
-            continue;
-        }
-        for channel in &mut pixel[..3] {
-            let value = (u32::from(*channel) * 255) / alpha;
-            *channel = value.min(255) as u8;
-        }
-    }
 }
 
 #[cfg(test)]

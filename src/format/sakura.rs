@@ -7,9 +7,10 @@ use crate::compressed::{
     CompressedExtractionSupport, CompressedLevelInfo, CompressedPlane, CompressedPlaneBytes,
     CompressedTile, CompressedTileMode, JpegColorSpace, JpegPlaneInfo, LossyCodec,
 };
+use crate::decode::compositor::{clear_outside_level, read_at_fraction};
 use crate::decode::{self, ImageFormat};
 use crate::error::{OpenSlideError, Result};
-use crate::format::{tiff::OpenslideHash, SlideBackend};
+use crate::format::{read_region_rgba_by_channel, tiff::OpenslideHash, SlideBackend};
 use crate::pixel::{GrayImage, RgbaImage};
 use crate::properties;
 use crate::util::_openslide_format_double as format_float;
@@ -155,6 +156,50 @@ impl SakuraSlide {
             y: tile_y,
         };
         Ok(index.tiles.get(&key).cloned())
+    }
+
+    /// Read at a position in the pixels of a level. Where a tile, or one of its
+    /// three channels, does not exist, the output is transparent.
+    #[allow(clippy::too_many_arguments)]
+    fn read_whole_pixels(
+        &self,
+        db: &SqliteDatabase,
+        source: &TileSource,
+        level_data: &SakuraLevel,
+        lx: i64,
+        ly: i64,
+        w: u32,
+        h: u32,
+    ) -> Result<RgbaImage> {
+        let size = i64::from(level_data.tile_size);
+        let tiles = |start: i64, len: u32, total: u64| {
+            let end = start.saturating_add(i64::from(len)).clamp(0, total as i64);
+            start.max(0) / size..(end + size - 1) / size
+        };
+        let mut output = RgbaImage::new(w, h);
+        for row in tiles(ly, h, level_data.height) {
+            for col in tiles(lx, w, level_data.width) {
+                let mut planes = Vec::with_capacity(3);
+                for channel in 0..3 {
+                    if let Some(blob) =
+                        self.cached_tile_blob(db, source, level_data, channel, col, row)?
+                    {
+                        planes.push(decode::decode_channel(ImageFormat::Jpeg, &blob, 0)?);
+                    }
+                }
+                let [red, green, blue] = planes.as_slice() else {
+                    continue;
+                };
+                blit_planes(
+                    [red, green, blue],
+                    &mut output,
+                    col * size - lx,
+                    row * size - ly,
+                );
+            }
+        }
+        clear_outside_level(&mut output, lx, ly, level_data.width, level_data.height);
+        Ok(output)
     }
 }
 
@@ -421,6 +466,30 @@ impl SlideBackend for SakuraSlide {
         }
 
         Ok(output)
+    }
+
+    fn read_region_rgba(
+        &self,
+        channels: [Option<u32>; 4],
+        x: i64,
+        y: i64,
+        level: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<RgbaImage> {
+        let (Some(level_data), Some(db), Some(source), [Some(0), Some(1), Some(2), None]) = (
+            self.levels.get(level as usize),
+            self.sqlite.as_ref(),
+            self.tile_source.as_ref(),
+            channels,
+        ) else {
+            return read_region_rgba_by_channel(self, channels, x, y, level, w, h);
+        };
+        let lx = x as f64 / level_data.downsample;
+        let ly = y as f64 / level_data.downsample;
+        read_at_fraction(channels, lx, ly, w, h, |lx, ly, w, h| {
+            self.read_whole_pixels(db, source, level_data, lx, ly, w, h)
+        })
     }
 
     fn properties(&self) -> &HashMap<String, String> {
@@ -1714,6 +1783,26 @@ fn decode_jpeg_associated_image_metadata(data: &[u8]) -> Option<AssociatedImage>
     })
 }
 
+fn blit_planes(planes: [&GrayImage; 3], output: &mut RgbaImage, dst_x: i64, dst_y: i64) {
+    let width = planes.iter().map(|plane| plane.width).min().unwrap_or(0);
+    let height = planes.iter().map(|plane| plane.height).min().unwrap_or(0);
+    let visible = |dst: i64, len: u32, total: u32| {
+        let end = (i64::from(total) - dst).clamp(0, i64::from(len));
+        (-dst).clamp(0, end) as usize..end as usize
+    };
+    let cols = visible(dst_x, width, output.width);
+    for row in visible(dst_y, height, output.height) {
+        for col in cols.clone() {
+            let (x, y) = (dst_x + col as i64, dst_y + row as i64);
+            let dst = (y as usize * output.width as usize + x as usize) * 4;
+            for (channel, plane) in planes.iter().enumerate() {
+                output.data[dst + channel] = plane.data[row * plane.width as usize + col];
+            }
+            output.data[dst + 3] = 255;
+        }
+    }
+}
+
 fn blit_gray_channel(tile: &GrayImage, output: &mut GrayImage, dst_x: f64, dst_y: f64) {
     let start_x = dst_x.floor() as i64;
     let start_y = dst_y.floor() as i64;
@@ -2530,51 +2619,25 @@ mod tests {
         assert_eq!(slide.level_tile_dimensions(1), None);
     }
 
-    #[test]
-    fn exposes_sakura_compressed_tiles_as_jpeg_planes() {
-        let source = TileSource {
-            root_page: 5,
-            blob_col: 1,
-            address: TileAddress::SakuraTileId { id_col: 0 },
-            focal_plane: Some(0),
-            rowid_alias_col: None,
-        };
-        let level = SakuraLevel {
-            width: 17,
-            height: 19,
-            downsample: 1.0,
-            tile_size: 16,
-        };
+    /// A slide with one level and the channels of its first tile.
+    fn slide_with_tiles(width: u64, height: u64, tile_size: u32, blobs: &[Vec<u8>]) -> SakuraSlide {
         let mut index = TileBlobIndex::default();
-        index.tiles.insert(
-            TileKey {
+        for (color, blob) in blobs.iter().enumerate() {
+            let key = TileKey {
                 level: Some(1),
-                color: Some(0),
+                color: Some(color as u8),
                 x: 0,
                 y: 0,
-            },
-            vec![10],
-        );
-        index.tiles.insert(
-            TileKey {
-                level: Some(1),
-                color: Some(1),
-                x: 0,
-                y: 0,
-            },
-            vec![20],
-        );
-        index.tiles.insert(
-            TileKey {
-                level: Some(1),
-                color: Some(2),
-                x: 0,
-                y: 0,
-            },
-            vec![30],
-        );
-        let slide = SakuraSlide {
-            levels: vec![level],
+            };
+            index.tiles.insert(key, blob.clone());
+        }
+        SakuraSlide {
+            levels: vec![SakuraLevel {
+                width,
+                height,
+                downsample: 1.0,
+                tile_size,
+            }],
             properties: HashMap::new(),
             sqlite: Some(SqliteDatabase {
                 path: PathBuf::new(),
@@ -2582,10 +2645,41 @@ mod tests {
                 reserved_bytes: 0,
                 tables: Vec::new(),
             }),
-            tile_source: Some(source),
+            tile_source: Some(TileSource {
+                root_page: 5,
+                blob_col: 1,
+                address: TileAddress::SakuraTileId { id_col: 0 },
+                focal_plane: Some(0),
+                rowid_alias_col: None,
+            }),
             tile_index: Mutex::new(Some(index)),
             associated_images: HashMap::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn area_without_a_tile_is_transparent() {
+        let rgb = [Some(0), Some(1), Some(2), None];
+        let tile = ONE_PIXEL_JPEG.to_vec();
+        let gray = decode::decode_channel(ImageFormat::Jpeg, &tile, 0)
+            .unwrap()
+            .data[0];
+
+        // Two tiles of one pixel, of which only the first exists.
+        let slide = slide_with_tiles(2, 1, 1, &[tile.clone(), tile.clone(), tile.clone()]);
+        let image = slide.read_region_rgba(rgb, -1, 0, 0, 4, 1).unwrap();
+        let pixel = [gray, gray, gray, 255];
+        assert_eq!(image.data, [[0; 4], pixel, [0; 4], [0; 4]].concat());
+
+        // A tile with a missing channel is not drawn.
+        let slide = slide_with_tiles(2, 1, 1, &[tile.clone(), tile]);
+        let image = slide.read_region_rgba(rgb, 0, 0, 0, 1, 1).unwrap();
+        assert_eq!(image.data, [0; 4]);
+    }
+
+    #[test]
+    fn exposes_sakura_compressed_tiles_as_jpeg_planes() {
+        let slide = slide_with_tiles(17, 19, 16, &[vec![10], vec![20], vec![30]]);
 
         let CompressedExtractionSupport::Supported(info) = slide.compressed_level_info(0).unwrap()
         else {

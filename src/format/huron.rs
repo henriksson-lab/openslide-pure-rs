@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::cache::TileCache;
 use crate::compressed::{CompressedExtractionSupport, CompressedTile, CompressedTileMode};
+use crate::decode;
 use crate::error::{OpenSlideError, Result};
 use crate::format::{tiff, SlideBackend};
 use crate::pixel::{GrayImage, RgbaImage};
@@ -265,6 +266,9 @@ fn associated_info(dir: &tiff::TiffDirectorySummary) -> Option<AssociatedImage> 
 }
 
 fn read_associated_with_tiff_crate(path: &Path, dir_index: usize) -> Result<RgbaImage> {
+    if let Some(image) = decode::read_tiff_jpeg_directory(path, dir_index)? {
+        return Ok(image);
+    }
     let file = crate::util::_openslide_fopen_std(path)?;
     let mut decoder = ::tiff::decoder::Decoder::new(file)
         .map_err(|err| OpenSlideError::Decode(format!("TIFF decoder setup failed: {err}")))?;

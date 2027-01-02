@@ -127,6 +127,20 @@ pub fn blit_rgb_to_rgba_many_same_src(
     Ok(())
 }
 
+/// Turn the premultiplied colours that the blits leave at edges into plain ones.
+pub(crate) fn unpremultiply_rgba(image: &mut RgbaImage) {
+    for pixel in image.data.as_chunks_mut::<4>().0.iter_mut() {
+        let alpha = u32::from(pixel[3]);
+        if alpha == 0 || alpha == 255 {
+            continue;
+        }
+        for channel in &mut pixel[..3] {
+            let value = (u32::from(*channel) * 255) / alpha;
+            *channel = value.min(255) as u8;
+        }
+    }
+}
+
 /// The fraction of a pixel that an interpolated read still tells apart is `1 / PHASES`.
 const PHASES: u32 = 128;
 

@@ -1954,7 +1954,10 @@ fn read_directory_rgba(
                 let strip_y = i as u32 * rows_per_strip;
                 let strip_h = rows_per_strip.min(height.saturating_sub(strip_y));
                 let jpeg = associated_jpeg_stream(file, dir, endian, width, strip_h, &data)?;
-                decode::decode_to_rgba(ImageFormat::Jpeg, &jpeg)?
+                let photometric = dir
+                    .value_u64(TIFFTAG_PHOTOMETRIC, endian)
+                    .unwrap_or(PHOTOMETRIC_RGB as u64) as u16;
+                decode::decode_tiff_jpeg_rgba(&jpeg, photometric)?
             }
             COMPRESSION_NONE => {
                 let samples = dir
@@ -2126,7 +2129,7 @@ fn read_tiled_directory_rgba(
                 }
                 COMPRESSION_JPEG | COMPRESSION_OLD_JPEG => {
                     let jpeg = aperio_jpeg_stream(file, &level, level.tile_w, level.tile_h, &data)?;
-                    decode::decode_to_rgba(ImageFormat::Jpeg, &jpeg)?
+                    decode::decode_tiff_jpeg_rgba(&jpeg, level.photometric)?
                 }
                 COMPRESSION_NONE => decode_raw_rgba_with_photometric(
                     &data,

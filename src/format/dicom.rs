@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -3686,26 +3687,18 @@ fn add_properties_element(
     }
 }
 
+/// Values as libdicom gives them: text, decimal strings (DS) and integer
+/// strings (IS) included, is exported as stored in the file.
 fn element_values_as_strings(element: &DicomElement) -> Vec<String> {
     match element.vr.as_ref() {
-        Some(
-            b"AE" | b"AS" | b"CS" | b"DA" | b"DT" | b"LO" | b"LT" | b"PN" | b"SH" | b"ST" | b"TM"
-            | b"UC" | b"UI" | b"UR" | b"UT",
-        ) => String::from_utf8_lossy(&element.value)
-            .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace())
-            .split('\\')
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .collect(),
-        Some(b"DS") => dicom_text_values(&element.value)
-            .filter_map(|value| value.parse::<f64>().ok())
-            .map(format_float)
-            .collect(),
-        Some(b"IS") => dicom_text_values(&element.value)
-            .filter_map(|value| value.parse::<i64>().ok())
-            .map(|value| value.to_string())
-            .collect(),
+        // one value, whatever it contains
+        Some(b"AS" | b"DA" | b"IS" | b"LO" | b"LT" | b"ST" | b"UR" | b"UT") => {
+            vec![dicom_text(element).into_owned()]
+        }
+        // values separated by backslashes
+        Some(b"AE" | b"CS" | b"DS" | b"DT" | b"PN" | b"SH" | b"TM" | b"UC" | b"UI") => {
+            dicom_text(element).split('\\').map(str::to_owned).collect()
+        }
         Some(b"FD") => element
             .value
             .as_chunks::<8>()
@@ -3765,7 +3758,7 @@ fn element_values_as_strings(element: &DicomElement) -> Vec<String> {
             .iter()
             .map(|chunk| read_u32(chunk, element.endian).to_string())
             .collect(),
-        Some(b"US") => element
+        Some(b"US" | b"AT") => element
             .value
             .as_chunks::<2>()
             .0
@@ -3796,15 +3789,18 @@ fn element_values_as_strings(element: &DicomElement) -> Vec<String> {
     }
 }
 
-fn dicom_text_values(value: &[u8]) -> impl Iterator<Item = String> {
-    String::from_utf8_lossy(value)
-        .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace())
-        .split('\\')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .collect::<Vec<_>>()
-        .into_iter()
+/// The text of an element, up to a NUL and without one byte of padding.
+fn dicom_text(element: &DicomElement) -> Cow<'_, str> {
+    let mut text = element.value.as_slice();
+    if element.vr != Some(*b"UI") {
+        if let [rest @ .., last] = text {
+            if last.is_ascii_whitespace() {
+                text = rest;
+            }
+        }
+    }
+    let end = text.iter().position(|&byte| byte == 0);
+    String::from_utf8_lossy(&text[..end.unwrap_or(text.len())])
 }
 
 fn dicom_keyword(tag: Tag) -> Option<&'static str> {
@@ -5634,11 +5630,11 @@ mod tests {
         let slide = DicomSlide::open(&path).unwrap();
         assert_eq!(
             slide.properties().get("dicom.PixelSpacing[0]"),
-            Some(&"0.00025000000000000001".to_string())
+            Some(&"0.00025".to_string())
         );
         assert_eq!(
             slide.properties().get("dicom.PixelSpacing[1]"),
-            Some(&"0.00050000000000000001".to_string())
+            Some(&"0.0005".to_string())
         );
         assert_eq!(
             slide.properties().get("dicom.ObjectiveLensPower"),
@@ -5682,7 +5678,7 @@ mod tests {
             slide.properties().get(
                 "dicom.SharedFunctionalGroupsSequence[0].PixelMeasuresSequence[0].PixelSpacing[0]"
             ),
-            Some(&"0.00025000000000000001".to_string())
+            Some(&"0.00025".to_string())
         );
         assert_eq!(
             slide
@@ -5795,13 +5791,13 @@ mod tests {
             slide.properties().get(
                 "dicom.SharedFunctionalGroupsSequence[0].PixelMeasuresSequence[0].PixelSpacing[0]"
             ),
-            Some(&"0.00025000000000000001".to_string())
+            Some(&"0.00025".to_string())
         );
         assert_eq!(
             slide.properties().get(
                 "dicom.SharedFunctionalGroupsSequence[0].PixelMeasuresSequence[0].PixelSpacing[1]"
             ),
-            Some(&"0.00050000000000000001".to_string())
+            Some(&"0.0005".to_string())
         );
         let _ = fs::remove_file(path);
     }
@@ -6300,14 +6296,24 @@ mod tests {
         assert_eq!(props.get("dicom.ImageType[2]"), Some(&"VOLUME".into()));
     }
 
+    fn text_element(tag: Tag, vr: &[u8; 2], value: &[u8]) -> DicomElement {
+        DicomElement {
+            tag,
+            vr: Some(*vr),
+            value: value.to_vec(),
+            items: Vec::new(),
+            endian: Endian::Little,
+        }
+    }
+
     #[test]
-    fn generic_property_export_canonicalizes_decimal_and_integer_strings() {
+    fn generic_property_export_keeps_text_as_stored() {
         let mut props = HashMap::new();
         let elements = vec![
             DicomElement {
                 tag: TAG_PIXEL_SPACING,
                 vr: Some(*b"DS"),
-                value: b"0.00025\\ +40.5 ".to_vec(),
+                value: b".000499\\37.447\\ +40.5 ".to_vec(),
                 items: Vec::new(),
                 endian: Endian::Little,
             },
@@ -6318,16 +6324,25 @@ mod tests {
                 items: Vec::new(),
                 endian: Endian::Little,
             },
+            text_element(TAG_SOFTWARE_VERSIONS, b"LO", b"v1\\2 "),
+            text_element(TAG_STUDY_TIME, b"TM", b""),
+            text_element(TAG_STUDY_INSTANCE_UID, b"UI", b"1.2\0"),
+            text_element(TAG_DIMENSION_INDEX_POINTER, b"AT", &[0x48, 0, 0x1e, 2]),
         ];
 
         add_properties_dataset(&mut props, "dicom", &elements);
 
-        assert_eq!(
-            props.get("dicom.PixelSpacing[0]"),
-            Some(&"0.00025000000000000001".into())
-        );
-        assert_eq!(props.get("dicom.PixelSpacing[1]"), Some(&"40.5".into()));
-        assert_eq!(props.get("dicom.NumberOfFrames"), Some(&"40".into()));
+        let value = |name| props.get(name).map(String::as_str);
+        assert_eq!(value("dicom.PixelSpacing[0]"), Some(".000499"));
+        assert_eq!(value("dicom.PixelSpacing[1]"), Some("37.447"));
+        assert_eq!(value("dicom.PixelSpacing[2]"), Some(" +40.5"));
+        assert_eq!(value("dicom.NumberOfFrames"), Some("+040"));
+        assert_eq!(value("dicom.SoftwareVersions"), Some("v1\\2"));
+        assert_eq!(value("dicom.StudyTime"), Some(""));
+        assert_eq!(value("dicom.StudyInstanceUID"), Some("1.2"));
+        // A tag is exported as two numbers, as libdicom gives it.
+        assert_eq!(value("dicom.DimensionIndexPointer[0]"), Some("72"));
+        assert_eq!(value("dicom.DimensionIndexPointer[1]"), Some("542"));
     }
 
     #[test]
@@ -6446,13 +6461,13 @@ mod tests {
             props.get(
                 "dicom.SharedFunctionalGroupsSequence[0].PixelMeasuresSequence[0].PixelSpacing[0]"
             ),
-            Some(&"0.00025000000000000001".into())
+            Some(&"0.00025".into())
         );
         assert_eq!(
             props.get(
                 "dicom.SharedFunctionalGroupsSequence[0].PixelMeasuresSequence[0].PixelSpacing[1]"
             ),
-            Some(&"0.00050000000000000001".into())
+            Some(&"0.0005".into())
         );
     }
 
@@ -6485,7 +6500,7 @@ mod tests {
         fs::write(&path, data).unwrap();
 
         let slide = DicomSlide::open(&path).unwrap();
-        assert!(slide.properties().get("dicom.ObjectiveLensPower").is_none());
+        assert_eq!(slide.properties()["dicom.ObjectiveLensPower"], "20X");
         assert!(slide
             .properties()
             .get(properties::PROPERTY_OBJECTIVE_POWER)

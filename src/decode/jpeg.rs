@@ -99,6 +99,17 @@ pub fn decode_jpeg_tiff_ycbcr_rgb_libjpeg(data: &[u8]) -> Result<(Vec<u8>, u32, 
     Ok((bgra_to_rgb(&bgra), width, height))
 }
 
+/// Decode a JPEG whose samples are RGB already, whatever its markers say.
+pub(crate) fn decode_jpeg_tiff_rgb_libjpeg(data: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
+    decode_jpeg_rgb_with_options(
+        data,
+        DecoderOptions::new_fast()
+            .jpeg_set_input_colorspace_override(InputColorspaceOverride::Force(ColorSpace::RGB))
+            .jpeg_set_out_colorspace(ColorSpace::RGB),
+        "TIFF RGB JPEG decode failed",
+    )
+}
+
 fn decode_jpeg_rgb_with_options(
     data: &[u8],
     options: DecoderOptions,
@@ -178,6 +189,13 @@ fn decode_jpeg_region_with_options(
         .map_err(|e| OpenSlideError::Decode(format!("{context}: {e}")))
 }
 
+pub(crate) fn merge_tiff_jpeg_tables(tables: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+    let mut assembled = Vec::with_capacity(data.len().saturating_add(tables.len()));
+    assemble_jpeg_with_tables(tables, data, &mut assembled)
+        .map_err(|e| OpenSlideError::Decode(format!("TIFF JPEG table assembly failed: {e}")))?;
+    Ok(assembled)
+}
+
 fn decode_tiff_jpeg_region_with_options(
     data: &[u8],
     tables: Option<&[u8]>,
@@ -189,9 +207,7 @@ fn decode_tiff_jpeg_region_with_options(
     context: &str,
 ) -> Result<Vec<u8>> {
     if let Some(tables) = tables.filter(|tables| !tables.is_empty()) {
-        let mut assembled = Vec::with_capacity(data.len().saturating_add(tables.len()));
-        assemble_jpeg_with_tables(tables, data, &mut assembled)
-            .map_err(|e| OpenSlideError::Decode(format!("TIFF JPEG table assembly failed: {e}")))?;
+        let assembled = merge_tiff_jpeg_tables(tables, data)?;
         decode_jpeg_region_with_options(&assembled, x, y, w, h, options, context)
     } else {
         decode_jpeg_region_with_options(data, x, y, w, h, options, context)
@@ -778,13 +794,13 @@ pub fn rgb_to_rgba(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
     use zune_jpeg::JpegHuffmanTableClass;
 
     // Minimal 1x1 RGB JPEG (3-component, same as used in the C code for testing)
-    const ONE_PIXEL_JPEG: &[u8] = &[
+    pub(crate) const ONE_PIXEL_JPEG: &[u8] = &[
         0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x08, 0x06, 0x06, 0x07, 0x06, 0x05, 0x08, 0x07,
         0x07, 0x07, 0x09, 0x09, 0x08, 0x0a, 0x0c, 0x14, 0x0d, 0x0c, 0x0b, 0x0b, 0x0c, 0x19, 0x12,
         0x13, 0x0f, 0x14, 0x1d, 0x1a, 0x1f, 0x1e, 0x1d, 0x1a, 0x1c, 0x1c, 0x20, 0x24, 0x2e, 0x27,

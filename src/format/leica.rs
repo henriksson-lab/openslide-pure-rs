@@ -2269,14 +2269,11 @@ fn decode_area_tile(path: &Path, area: &Area, tile_no: u64) -> Result<LeicaTile>
             } else {
                 raw
             };
-            let (rgb, width, height) = if area.jpeg_tables.is_some() {
-                let jpeg = merge_jpeg_tables(&jpeg, area.jpeg_tables.as_deref())?;
-                decode::decode_rgb_libjpeg(ImageFormat::Jpeg, &jpeg)?
-            } else if area.photometric == PHOTOMETRIC_YCBCR {
-                decode::decode_tiff_ycbcr_rgb_libjpeg(ImageFormat::Jpeg, &jpeg)?
-            } else {
-                decode::decode_rgb_libjpeg(ImageFormat::Jpeg, &jpeg)?
+            let jpeg = match &area.jpeg_tables {
+                Some(tables) => merge_jpeg_tables(&jpeg, Some(tables))?,
+                None => jpeg,
             };
+            let (rgb, width, height) = decode::decode_tiff_jpeg_rgb(&jpeg, area.photometric)?;
             Ok(LeicaTile { width, height, rgb })
         }
         COMPRESSION_NONE => decode_uncompressed_tile(area, decode_w, decode_h, &raw),

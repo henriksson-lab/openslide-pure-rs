@@ -127,8 +127,24 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         result
     }
 
+    /// Decode a baseline image at 1/2, 1/4 or 1/8 size, with the same rules as
+    /// libjpeg with `scale_denom` 2, 4 or 8.
     pub(crate) fn decode_scaled_baseline_into<B: BitStream>(
         &mut self, out: &mut [u8],
+    ) -> Result<(), DecodeErrors> {
+        let denominator = self.options.jpeg_get_scale().denominator();
+        let region = DecodeRegion {
+            x: 0,
+            y: 0,
+            width: usize::from(self.info.width).div_ceil(denominator),
+            height: usize::from(self.info.height).div_ceil(denominator),
+        };
+        self.decode_scaled_baseline_region_into::<B>(region, out)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn decode_scaled_baseline_region_into<B: BitStream>(
+        &mut self, region: DecodeRegion, out: &mut [u8],
     ) -> Result<(), DecodeErrors> {
         setup_component_params(self)?;
 
@@ -138,9 +154,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 "Scaled baseline path requires a reduced JPEG scale",
             ));
         }
-        if self.restart_interval != 0 || usize::from(self.num_scans) != self.components.len() {
+        if usize::from(self.num_scans) != self.components.len() {
             return Err(DecodeErrors::FormatStatic(
-                "Scaled baseline path only supports single-scan images without restarts",
+                "Scaled baseline path only supports single-scan images",
             ));
         }
         if !matches!(self.input_colorspace, ColorSpace::Luma | ColorSpace::YCbCr) {
@@ -150,181 +166,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
         if self.input_colorspace.num_components() != self.components.len() {
             return Err(DecodeErrors::FormatStatic(
-                "Scaled baseline path requires the input colorspace component count to match the JPEG"
-            ));
-        }
-
-        self.check_tables::<B>()?;
-
-        let denominator = scale.denominator();
-        let block_output = 8 / denominator;
-        let scaled_width = usize::from(self.info.width).div_ceil(denominator);
-        let scaled_height = usize::from(self.info.height).div_ceil(denominator);
-        let out_components = self.options.jpeg_get_out_colorspace().num_components();
-        let expected_size = scaled_width
-            .checked_mul(scaled_height)
-            .and_then(|v| v.checked_mul(out_components))
-            .ok_or(DecodeErrors::FormatStatic(
-                "Scaled baseline output size overflows usize",
-            ))?;
-        if out.len() < expected_size {
-            return Err(DecodeErrors::TooSmallOutput(expected_size, out.len()));
-        }
-
-        let mcu_x = self.mcu_x;
-        let mcu_y = self.mcu_y;
-        let plane_shapes: Vec<(usize, usize)> = self
-            .components
-            .iter()
-            .map(|component| {
-                (
-                    mcu_x * component.horizontal_sample * block_output,
-                    mcu_y * component.vertical_sample * block_output,
-                )
-            })
-            .collect();
-        let mut planes: Vec<Vec<i16>> = plane_shapes
-            .iter()
-            .map(|(stride, rows)| vec![0; stride * rows])
-            .collect();
-        let mut stream = B::new();
-        let mut tmp = [0_i32; DCT_BLOCK];
-        let mut idct_out = [0_i16; DCT_BLOCK];
-        let idct = choose_scaled_idct_func(scale, &self.options);
-        let z_order = self.z_order;
-        let z_scans = &z_order[..usize::from(self.num_scans)];
-
-        for mcu_row in 0..mcu_y {
-            for mcu_col in 0..mcu_x {
-                for &component_index in z_scans {
-                    let (horizontal_sample, vertical_sample) = {
-                        let component = &self.components[component_index];
-                        (component.horizontal_sample, component.vertical_sample)
-                    };
-
-                    for v_samp in 0..vertical_sample {
-                        for h_samp in 0..horizontal_sample {
-                            tmp.fill(0);
-                            idct_out.fill(0);
-
-                            {
-                                let component = &mut self.components[component_index];
-                                let (dc_table, ac_table) = B::get_dc_ac_tables(
-                                    &mut self.entropy_tables,
-                                    component.dc_huff_table % MAX_COMPONENTS,
-                                    component.ac_huff_table % MAX_COMPONENTS,
-                                )?;
-                                stream.decode_mcu_block(
-                                    &mut self.stream,
-                                    dc_table,
-                                    ac_table,
-                                    &component.quantization_table,
-                                    &mut tmp,
-                                    &mut component.dc_pred,
-                                    &mut component.dc_diff,
-                                )?;
-                            }
-
-                            idct(&mut tmp, &mut idct_out, 8);
-
-                            let plane_stride = plane_shapes[component_index].0;
-                            let out_x = (mcu_col * horizontal_sample + h_samp) * block_output;
-                            let out_y = (mcu_row * vertical_sample + v_samp) * block_output;
-                            let plane = &mut planes[component_index];
-
-                            for y in 0..block_output {
-                                let dst_row = out_y + y;
-                                let dst = dst_row * plane_stride + out_x;
-                                plane[dst..dst + block_output]
-                                    .copy_from_slice(&idct_out[y * 8..y * 8 + block_output]);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        match self.check_stream_marker_after_mcu_width(&mut stream)? {
-            McuContinuation::Ok | McuContinuation::Terminate => {}
-            McuContinuation::DnlFound => {
-                return Err(DecodeErrors::FormatStatic(
-                    "DNL is not supported in scaled baseline fast path",
-                ))
-            }
-            McuContinuation::AnotherSos | McuContinuation::InterScanMarker(_) => {
-                return Err(DecodeErrors::FormatStatic(
-                    "Multiple scans are not supported in scaled baseline fast path",
-                ))
-            }
-        }
-
-        let y_stride = plane_shapes[0].0;
-        let y_rows = plane_shapes[0].1;
-        let mut expanded: [Vec<i16>; MAX_COMPONENTS] = core::array::from_fn(|_| Vec::new());
-        expanded[0] = planes[0].clone();
-
-        if self.input_colorspace == ColorSpace::YCbCr {
-            for component_index in 1..self.components.len().min(3) {
-                expanded[component_index].resize(y_stride * y_rows, 0);
-                let component = &self.components[component_index];
-                let src_stride = plane_shapes[component_index].0;
-                let src_rows = plane_shapes[component_index].1;
-                let h_scale = self.h_max / component.horizontal_sample;
-                let v_scale = self.v_max / component.vertical_sample;
-
-                for y in 0..y_rows {
-                    let src_y = (y / v_scale).min(src_rows.saturating_sub(1));
-                    for x in 0..y_stride {
-                        let src_x = (x / h_scale).min(src_stride.saturating_sub(1));
-                        expanded[component_index][y * y_stride + x] =
-                            planes[component_index][src_y * src_stride + src_x];
-                    }
-                }
-            }
-        }
-
-        let mut channels: [&[i16]; MAX_COMPONENTS] = [&[]; MAX_COMPONENTS];
-        for (index, channel) in channels.iter_mut().enumerate() {
-            *channel = &expanded[index];
-        }
-        color_convert(
-            &channels,
-            self.color_convert_16,
-            self.input_colorspace,
-            self.options.jpeg_get_out_colorspace(),
-            &mut out[..expected_size],
-            scaled_width,
-            y_stride,
-        )?;
-
-        self.pixels_decoded = expected_size;
-        Ok(())
-    }
-
-    pub(crate) fn decode_scaled_baseline_region_into<B: BitStream>(
-        &mut self, region: DecodeRegion, out: &mut [u8],
-    ) -> Result<(), DecodeErrors> {
-        setup_component_params(self)?;
-
-        let scale = self.options.jpeg_get_scale();
-        if scale == JpegScale::Full {
-            return Err(DecodeErrors::FormatStatic(
-                "Scaled baseline region path requires a reduced JPEG scale",
-            ));
-        }
-        if self.restart_interval != 0 || usize::from(self.num_scans) != self.components.len() {
-            return Err(DecodeErrors::FormatStatic(
-                "Scaled baseline region path only supports single-scan images without restarts",
-            ));
-        }
-        if !matches!(self.input_colorspace, ColorSpace::Luma | ColorSpace::YCbCr) {
-            return Err(DecodeErrors::FormatStatic(
-                "Scaled baseline region path only supports Luma and YCbCr input",
-            ));
-        }
-        if self.input_colorspace.num_components() != self.components.len() {
-            return Err(DecodeErrors::FormatStatic(
-                "Scaled baseline region path requires the input colorspace component count to match the JPEG",
+                "Scaled baseline path requires the input colorspace component count to match the JPEG",
             ));
         }
 
@@ -363,13 +205,33 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             ))?;
         let mut stripe_rgb = vec![0; stripe_rgb_len];
 
-        let plane_shapes: Vec<(usize, usize)> = self
+        // Subsampled components are scaled less where that saves upsampling.
+        let block_sizes: Vec<usize> = self
             .components
             .iter()
             .map(|component| {
+                let mut size = block_output;
+                while size < 8
+                    && (self.h_max * block_output) % (component.horizontal_sample * size * 2) == 0
+                    && (self.v_max * block_output) % (component.vertical_sample * size * 2) == 0
+                {
+                    size *= 2;
+                }
+                size
+            })
+            .collect();
+        let idcts: Vec<_> = block_sizes
+            .iter()
+            .map(|&size| choose_scaled_idct_func(size, &self.options))
+            .collect();
+        let plane_shapes: Vec<(usize, usize)> = self
+            .components
+            .iter()
+            .zip(&block_sizes)
+            .map(|(component, size)| {
                 (
-                    mcu_x * component.horizontal_sample * block_output,
-                    component.vertical_sample * block_output,
+                    mcu_x * component.horizontal_sample * size,
+                    component.vertical_sample * size,
                 )
             })
             .collect();
@@ -380,96 +242,112 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         let mut expanded: [Vec<i16>; MAX_COMPONENTS] = core::array::from_fn(|_| Vec::new());
         let mut stream = B::new();
         let mut tmp = [0_i32; DCT_BLOCK];
-        let mut idct_out = [0_i16; DCT_BLOCK];
-        let idct = choose_scaled_idct_func(scale, &self.options);
         let z_order = self.z_order;
         let z_scans = &z_order[..usize::from(self.num_scans)];
         let region_y_end = region.y + region.height;
         let mut decoded_all_mcu_rows = false;
+        let mut truncated = false;
+        self.todo = if self.restart_interval != 0 { self.restart_interval } else { usize::MAX };
 
         for mcu_row in 0..mcu_y {
             for plane in &mut planes {
                 plane.fill(0);
             }
 
-            for mcu_col in 0..mcu_x {
+            'row: for mcu_col in 0..mcu_x {
+                if truncated {
+                    break;
+                }
                 for &component_index in z_scans {
                     let (horizontal_sample, vertical_sample) = {
                         let component = &self.components[component_index];
                         (component.horizontal_sample, component.vertical_sample)
                     };
+                    let size = block_sizes[component_index];
+                    let plane_stride = plane_shapes[component_index].0;
 
                     for v_samp in 0..vertical_sample {
                         for h_samp in 0..horizontal_sample {
                             tmp.fill(0);
-                            idct_out.fill(0);
 
-                            {
-                                let component = &mut self.components[component_index];
-                                let (dc_table, ac_table) = B::get_dc_ac_tables(
-                                    &mut self.entropy_tables,
-                                    component.dc_huff_table % MAX_COMPONENTS,
-                                    component.ac_huff_table % MAX_COMPONENTS,
-                                )?;
-                                stream.decode_mcu_block(
-                                    &mut self.stream,
-                                    dc_table,
-                                    ac_table,
-                                    &component.quantization_table,
-                                    &mut tmp,
-                                    &mut component.dc_pred,
-                                    &mut component.dc_diff,
-                                )?;
+                            let component = &mut self.components[component_index];
+                            let (dc_table, ac_table) = B::get_dc_ac_tables(
+                                &mut self.entropy_tables,
+                                component.dc_huff_table % MAX_COMPONENTS,
+                                component.ac_huff_table % MAX_COMPONENTS,
+                            )?;
+                            let result = stream.decode_mcu_block(
+                                &mut self.stream,
+                                dc_table,
+                                ac_table,
+                                &component.quantization_table,
+                                &mut tmp,
+                                &mut component.dc_pred,
+                                &mut component.dc_diff,
+                            );
+                            // Same treatment of damaged data as at full size.
+                            if let Err(err) = result {
+                                if err.is_recoverable_eof() || self.options.strict_mode() {
+                                    return Err(err);
+                                }
+                                if self.stream.eof()? {
+                                    return Err(DecodeErrors::ExhaustedData);
+                                }
+                                error!("{}", err);
+                                truncated = true;
+                                break 'row;
                             }
 
-                            idct(&mut tmp, &mut idct_out, 8);
-
-                            let plane_stride = plane_shapes[component_index].0;
-                            let out_x = (mcu_col * horizontal_sample + h_samp) * block_output;
-                            let out_y = (v_samp) * block_output;
-                            let plane = &mut planes[component_index];
-
-                            for y in 0..block_output {
-                                let dst_row = out_y + y;
-                                let dst = dst_row * plane_stride + out_x;
-                                plane[dst..dst + block_output]
-                                    .copy_from_slice(&idct_out[y * 8..y * 8 + block_output]);
-                            }
+                            let out_x = (mcu_col * horizontal_sample + h_samp) * size;
+                            let out_y = v_samp * size;
+                            idcts[component_index](
+                                &mut tmp,
+                                &mut planes[component_index][out_y * plane_stride + out_x..],
+                                plane_stride,
+                            );
                         }
                     }
+                }
+
+                self.todo = self.todo.wrapping_sub(1);
+                if self.todo == 0 {
+                    self.handle_rst_main_with_status(&mut stream)?;
                 }
             }
 
             let stripe_start_y = mcu_row * stripe_rows;
             let visible_rows = min(stripe_rows, scaled_height.saturating_sub(stripe_start_y));
             if stripe_start_y < region_y_end && stripe_start_y + visible_rows > region.y {
-                expanded[0].clear();
-                expanded[0].extend_from_slice(&planes[0]);
-
-                if self.input_colorspace == ColorSpace::YCbCr {
-                    for component_index in 1..self.components.len().min(3) {
-                        expanded[component_index].clear();
-                        expanded[component_index].resize(y_stride * stripe_rows, 0);
-                        let component = &self.components[component_index];
-                        let src_stride = plane_shapes[component_index].0;
-                        let src_rows = plane_shapes[component_index].1;
-                        let h_scale = self.h_max / component.horizontal_sample;
-                        let v_scale = self.v_max / component.vertical_sample;
-
-                        for y in 0..stripe_rows {
-                            let src_y = (y / v_scale).min(src_rows.saturating_sub(1));
-                            for x in 0..y_stride {
-                                let src_x = (x / h_scale).min(src_stride.saturating_sub(1));
-                                expanded[component_index][y * y_stride + x] =
-                                    planes[component_index][src_y * src_stride + src_x];
+                let mut channels: [&[i16]; MAX_COMPONENTS] = [&[]; MAX_COMPONENTS];
+                for (index, (channel, expanded)) in channels.iter_mut().zip(&mut expanded).enumerate() {
+                    let Some(component) = self.components.get(index) else {
+                        break;
+                    };
+                    let size = block_sizes[index];
+                    let h_scale =
+                        (self.h_max * block_output) / (component.horizontal_sample * size);
+                    let v_scale = (self.v_max * block_output) / (component.vertical_sample * size);
+                    if (h_scale, v_scale) == (1, 1) {
+                        *channel = &planes[index];
+                        continue;
+                    }
+                    let src_stride = plane_shapes[index].0;
+                    let src_width = (usize::from(self.info.width)
+                        * component.horizontal_sample
+                        * size)
+                        .div_ceil(self.h_max * 8);
+                    expanded.resize(y_stride * stripe_rows, 0);
+                    for (y, row) in expanded.chunks_exact_mut(y_stride).enumerate() {
+                        let src = &planes[index][y / v_scale * src_stride..][..src_width];
+                        if (h_scale, v_scale) == (2, 1) && block_output > 1 && src_width > 2 {
+                            upsample_h2v1_libjpeg(src, row);
+                        } else {
+                            for (src, row) in src.iter().zip(row.chunks_mut(h_scale)) {
+                                row.fill(*src);
                             }
                         }
                     }
-                }
-
-                let mut channels: [&[i16]; MAX_COMPONENTS] = [&[]; MAX_COMPONENTS];
-                for (index, channel) in channels.iter_mut().enumerate() {
-                    *channel = &expanded[index];
+                    *channel = expanded;
                 }
                 color_convert(
                     &channels,
@@ -504,7 +382,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             }
         }
 
-        if decoded_all_mcu_rows {
+        if decoded_all_mcu_rows && !truncated {
             match self.check_stream_marker_after_mcu_width(&mut stream)? {
                 McuContinuation::Ok | McuContinuation::Terminate => {}
                 McuContinuation::DnlFound => {
@@ -1823,4 +1701,14 @@ pub(crate) enum McuContinuation {
     /// The DNL marker was found and parsed. The scan is complete and
     /// `info.height` has been updated to the actual number of lines.
     DnlFound,
+}
+
+/// Double the width of a row as `h2v1_fancy_upsample` of libjpeg does.
+fn upsample_h2v1_libjpeg(input: &[i16], output: &mut [i16]) {
+    let last = input.len() - 1;
+    for (x, pair) in output.chunks_exact_mut(2).take(input.len()).enumerate() {
+        let near = input[x] * 3;
+        pair[0] = if x == 0 { input[0] } else { (near + input[x - 1] + 1) >> 2 };
+        pair[1] = if x == last { input[x] } else { (near + input[x + 1] + 2) >> 2 };
+    }
 }
