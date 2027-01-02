@@ -2307,8 +2307,7 @@ fn read_trestle_tile_with_tiff_crate(
         .map_err(|err| OpenSlideError::Decode(format!("TIFF color type read failed: {err}")))?;
     let chunk_index = u32::try_from(tile_no)
         .map_err(|_| OpenSlideError::Format("Trestle TIFF tile index too large".into()))?;
-    let image = decoder
-        .read_chunk(chunk_index)
+    let image = crate::util::read_tiff_chunk(&mut decoder, chunk_index)
         .map_err(|err| OpenSlideError::Decode(format!("TIFF chunk decode failed: {err}")))?;
     decoded_tiff_chunk_to_trestle_tile(image, color_type, width, height)
 }
@@ -2405,7 +2404,7 @@ fn read_trestle_planar_tile_with_tiff_crate(
         }
         let chunk_index = u32::try_from(chunk_index_u64)
             .map_err(|_| OpenSlideError::Format("Trestle TIFF tile index too large".into()))?;
-        let image = decoder.read_chunk(chunk_index).map_err(|err| {
+        let image = crate::util::read_tiff_chunk(&mut decoder, chunk_index).map_err(|err| {
             OpenSlideError::Decode(format!("TIFF planar LZW chunk decode failed: {err}"))
         })?;
         match &image {
@@ -4567,5 +4566,30 @@ mod tests {
             0xff, 0xd8, 0xff, 0xe0, 0x00, 0x02, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00,
             0x02, 0x03, 0x01, 0x11, 0x00, 0xff, 0xd9,
         ]
+    }
+
+    #[test]
+    fn edge_tile_from_the_tiff_crate_has_the_full_size() {
+        use crate::format::tiff::tests::{deflate, make_edge_tiff};
+
+        for planar_config in [PLANARCONFIG_CONTIG, PLANARCONFIG_SEPARATE] {
+            let path = std::env::temp_dir().join(format!(
+                "openslide-rs-trestle-edge-{planar_config}-{}.tif",
+                std::process::id()
+            ));
+            let data = make_edge_tiff(planar_config, COMPRESSION_ADOBE_DEFLATE, deflate);
+            std::fs::write(&path, data).unwrap();
+            let tile = if planar_config == PLANARCONFIG_CONTIG {
+                read_trestle_tile_with_tiff_crate(&path, 0, 1, 2, 2)
+            } else {
+                let tiff = TiffFile::open(&path).unwrap();
+                let level = TrestleLevel::from_directory(&tiff, 0, 0, 0).unwrap();
+                read_trestle_planar_tile_with_tiff_crate(&path, 0, &level, 1)
+            }
+            .unwrap();
+            assert_eq!((tile.width, tile.height), (2, 2));
+            assert_eq!(tile.rgb[..3], [40, 50, 60]);
+            std::fs::remove_file(path).unwrap();
+        }
     }
 }

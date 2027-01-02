@@ -310,6 +310,41 @@ pub(crate) fn check_decoded_size(width: u32, height: u32) -> Result<()> {
     Ok(())
 }
 
+/// Read a TIFF tile or strip with the full size of the tile, like libtiff.
+///
+/// The tiff crate crops tiles at the right and bottom edge to the image, so they
+/// are padded with zeros here.
+pub(crate) fn read_tiff_chunk<R: std::io::Read + std::io::Seek>(
+    decoder: &mut tiff::decoder::Decoder<R>,
+    chunk_index: u32,
+) -> tiff::TiffResult<tiff::decoder::DecodingResult> {
+    use tiff::decoder::{ChunkType, DecodingResult};
+
+    fn pad<T: Copy + Default>(data: &[T], from: (u32, u32), to: (u32, u32)) -> Vec<T> {
+        let samples = data.len() / (from.0 as usize * from.1 as usize);
+        let mut out = vec![T::default(); to.0 as usize * to.1 as usize * samples];
+        for (src, dst) in data
+            .chunks_exact(from.0 as usize * samples)
+            .zip(out.chunks_exact_mut(to.0 as usize * samples))
+        {
+            dst[..src.len()].copy_from_slice(src);
+        }
+        out
+    }
+
+    let image = decoder.read_chunk(chunk_index)?;
+    let from = decoder.chunk_data_dimensions(chunk_index);
+    let to = decoder.chunk_dimensions();
+    if decoder.get_chunk_type() == ChunkType::Strip || from == to {
+        return Ok(image);
+    }
+    Ok(match image {
+        DecodingResult::U8(data) => DecodingResult::U8(pad(&data, from, to)),
+        DecodingResult::U16(data) => DecodingResult::U16(pad(&data, from, to)),
+        other => other,
+    })
+}
+
 pub(crate) fn read_file_range(path: &Path, offset: u64, len: u64) -> Result<Vec<u8>> {
     let mut file = _openslide_fopen(path)?;
     let file_len = u64::try_from(_openslide_fsize(&mut file)?).map_err(|_| {

@@ -1792,7 +1792,7 @@ impl BifTilemapLevel {
             }
             let chunk_index = u32::try_from(chunk_index_u64)
                 .map_err(|_| OpenSlideError::Format("Ventana BIF tile index too large".into()))?;
-            let image = decoder.read_chunk(chunk_index).map_err(|err| {
+            let image = crate::util::read_tiff_chunk(&mut decoder, chunk_index).map_err(|err| {
                 OpenSlideError::Decode(format!("TIFF planar chunk decode failed: {err}"))
             })?;
             match &image {
@@ -2992,8 +2992,7 @@ fn read_bif_tile_with_tiff_crate(
         .map_err(|err| OpenSlideError::Decode(format!("TIFF color type read failed: {err}")))?;
     let chunk_index = u32::try_from(tile_no)
         .map_err(|_| OpenSlideError::Format("Ventana BIF tile index too large".into()))?;
-    let image = decoder
-        .read_chunk(chunk_index)
+    let image = crate::util::read_tiff_chunk(&mut decoder, chunk_index)
         .map_err(|err| OpenSlideError::Decode(format!("TIFF chunk decode failed: {err}")))?;
     decoded_tiff_chunk_to_bif_tile(image, color_type, width, height)
 }
@@ -5857,5 +5856,27 @@ mod tests {
         assert_eq!((w as i64, h as i64), (x + 2, y + 2));
 
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn edge_tile_from_the_tiff_crate_has_the_full_size() {
+        use crate::format::tiff::tests::{deflate, make_edge_tiff};
+
+        for planar_config in [PLANARCONFIG_CONTIG, PLANARCONFIG_SEPARATE] {
+            let path = temp_path(&format!("edge-{planar_config}.tif"));
+            let data = make_edge_tiff(planar_config, COMPRESSION_ADOBE_DEFLATE, deflate);
+            fs::write(&path, data).unwrap();
+            let tile = if planar_config == PLANARCONFIG_CONTIG {
+                read_bif_tile_with_tiff_crate(&path, 0, 1, 2, 2)
+            } else {
+                let tiff = TiffFile::open(&path).unwrap();
+                let level = BifTilemapLevel::from_dir(&tiff, tiff.directory(0).unwrap()).unwrap();
+                level.read_planar_tile_with_tiff_crate(&path, 1)
+            }
+            .unwrap();
+            assert_eq!((tile.width, tile.height), (2, 2));
+            assert_eq!(tile.rgb[..3], [40, 50, 60]);
+            fs::remove_file(path).unwrap();
+        }
     }
 }

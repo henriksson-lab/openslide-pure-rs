@@ -2994,7 +2994,7 @@ fn read_leica_tiff_chunk_bytes(
     })?;
     let chunk_index = u32::try_from(chunk_index_u64)
         .map_err(|_| OpenSlideError::Format("Leica TIFF chunk index too large".into()))?;
-    let image = decoder.read_chunk(chunk_index).map_err(|err| {
+    let image = crate::util::read_tiff_chunk(&mut decoder, chunk_index).map_err(|err| {
         OpenSlideError::Decode(format!("Leica TIFF compressed chunk decode failed: {err}"))
     })?;
     match image {
@@ -5087,5 +5087,29 @@ mod tests {
         };
         dicom_toolkit_jpeg2000::encode(pixels, width, height, components, 8, false, &options)
             .expect("encode JPEG 2000 fixture")
+    }
+
+    #[test]
+    fn edge_tile_from_the_tiff_crate_has_the_full_size() {
+        use crate::format::tiff::tests::{deflate, make_edge_tiff};
+
+        for planar_config in [PLANARCONFIG_CONTIG, PLANARCONFIG_SEPARATE] {
+            let path = temp_path(&format!("edge-{planar_config}.tif"));
+            let data = make_edge_tiff(planar_config, COMPRESSION_ADOBE_DEFLATE, deflate);
+            fs::write(&path, data).unwrap();
+            let area = leica_test_area(3, 1, COMPRESSION_ADOBE_DEFLATE, vec![0; 2], vec![1; 2]);
+            let (size, samples) = if planar_config == PLANARCONFIG_CONTIG {
+                (12, 3)
+            } else {
+                (4, 1)
+            };
+            let tile = read_leica_tiff_chunk_bytes(&path, &area, 1, size, vec![1; samples]);
+            let tile = tile.unwrap();
+            assert_eq!(tile.len(), size);
+            assert_eq!(tile[0], 40);
+            // The pixel after it is outside of the image
+            assert_eq!(tile[samples], 0);
+            fs::remove_file(path).unwrap();
+        }
     }
 }

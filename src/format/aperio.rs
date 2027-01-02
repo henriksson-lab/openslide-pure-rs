@@ -1530,7 +1530,7 @@ fn read_aperio_planar_lzw_plane(
         .map_err(|err| OpenSlideError::Decode(format!("TIFF directory seek failed: {err}")))?;
     let chunk_index = u32::try_from(plane_tile)
         .map_err(|_| OpenSlideError::Format("Aperio planar LZW chunk index too large".into()))?;
-    let image = decoder.read_chunk(chunk_index).map_err(|err| {
+    let image = crate::util::read_tiff_chunk(&mut decoder, chunk_index).map_err(|err| {
         OpenSlideError::Decode(format!("Aperio planar LZW chunk decode failed: {err}"))
     })?;
     match image {
@@ -2806,11 +2806,7 @@ fn openslide_tiff_read_tile_channel(
         .read_chunk(chunk_index)
         .map_err(|err| OpenSlideError::Decode(format!("TIFF LZW chunk decode failed: {err}")))?;
 
-    let (width, height) = if level.planar_config == PLANARCONFIG_SEPARATE {
-        (level.tile_w, level.tile_h)
-    } else {
-        decoder.chunk_data_dimensions(chunk_index)
-    };
+    let (width, height) = decoder.chunk_data_dimensions(chunk_index);
     let (stride, sample_offset) = if level.planar_config == PLANARCONFIG_SEPARATE {
         (1usize, 0usize)
     } else {
@@ -5205,5 +5201,27 @@ mod tests {
         };
         dicom_toolkit_jpeg2000::encode(pixels, width, height, components, 8, false, &options)
             .unwrap()
+    }
+
+    #[test]
+    fn planar_edge_tile_from_the_tiff_crate_is_decoded() {
+        use crate::format::tiff::tests::{deflate, make_edge_tiff};
+
+        let path = temp_path("planar-edge.tif");
+        let data = make_edge_tiff(PLANARCONFIG_SEPARATE, COMPRESSION_ADOBE_DEFLATE, deflate);
+        fs::write(&path, data).unwrap();
+        let mut level = test_level(0, 3, 1, 2, 2, []);
+        level.planar_config = PLANARCONFIG_SEPARATE;
+
+        let file = crate::util::_openslide_fopen(&path).unwrap();
+        let plane = read_aperio_planar_lzw_plane(&file, &level, 1, 4, 1).unwrap();
+        assert_eq!(plane, [40, 0, 0, 0]);
+        for (channel, value) in [(0, 40), (1, 50), (2, 60)] {
+            let tile = openslide_tiff_read_tile_channel(&path, &level, 1, channel).unwrap();
+            assert_eq!(tile.data[0], value);
+            assert_eq!(tile.width, 1);
+        }
+
+        fs::remove_file(path).unwrap();
     }
 }

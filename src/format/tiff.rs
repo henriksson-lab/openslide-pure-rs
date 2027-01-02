@@ -1248,11 +1248,14 @@ impl GenericTiffSlide {
 
     fn decode_level_tile(&self, level: &TiffLevel, tile_no: u64) -> Result<CachedTile> {
         let (actual_w, actual_h) = tile_visible_size(level, tile_no)?;
+        // Tiles at the right and bottom edge are stored in full, and clipped when
+        // they are drawn
+        let (tile_w, tile_h) = (level.tile_width, level.tile_height);
         let tile = if level.planar_config == PLANARCONFIG_SEPARATE {
             if should_use_tiff_decoder_for_planar(level) {
                 openslide_tiff_read_tile(&self.path, level, tile_no, actual_w, actual_h)?
             } else {
-                decode_separate_tile(&self.path, level, tile_no, actual_w, actual_h)?
+                decode_separate_tile(&self.path, level, tile_no, tile_w, tile_h)?
             }
         } else {
             if should_use_tiff_decoder_for_contiguous(level) {
@@ -1309,18 +1312,18 @@ impl GenericTiffSlide {
                             rgb: rgb.into(),
                         }
                     }
-                    COMPRESSION_NONE => decode_uncompressed_tile(level, actual_w, actual_h, &raw)?,
+                    COMPRESSION_NONE => decode_uncompressed_tile(level, tile_w, tile_h, &raw)?,
                     COMPRESSION_PACKBITS => {
                         let decoded =
-                            unpack_packbits(&raw, expected_tile_bytes(level, actual_w, actual_h)?)?;
-                        decode_uncompressed_tile(level, actual_w, actual_h, &decoded)?
+                            unpack_packbits(&raw, expected_tile_bytes(level, tile_w, tile_h)?)?;
+                        decode_uncompressed_tile(level, tile_w, tile_h, &decoded)?
                     }
                     COMPRESSION_ADOBE_DEFLATE | COMPRESSION_DEFLATE => {
                         let inflated = inflate_tiff_deflate(
                             &raw,
-                            expected_tile_bytes(level, actual_w, actual_h)?,
+                            expected_tile_bytes(level, tile_w, tile_h)?,
                         )?;
-                        decode_uncompressed_tile(level, actual_w, actual_h, &inflated)?
+                        decode_uncompressed_tile(level, tile_w, tile_h, &inflated)?
                     }
                     COMPRESSION_JP2K_YCBCR | COMPRESSION_JP2K_RGB | COMPRESSION_JP2K => {
                         let colorspace = match level.compression {
@@ -1334,15 +1337,15 @@ impl GenericTiffSlide {
                             level.dir,
                             level.photometric,
                             level.samples_per_pixel,
-                            actual_w,
-                            actual_h
+                            tile_w,
+                            tile_h
                         );
                         let (rgb, width, height) = decode::default_decoder_api()
                             .decode_jpeg2000_rgb(
                                 &raw,
                                 decode::jpeg2000::Jpeg2000DecodeOptions::new(
-                                    actual_w,
-                                    actual_h,
+                                    tile_w,
+                                    tile_h,
                                     level.channel_count() as u16,
                                     decode::jpeg2000::Jpeg2000OutputFormat::Rgb,
                                     &context,
@@ -1352,8 +1355,8 @@ impl GenericTiffSlide {
                                     decode::jpeg2000::Jpeg2000TileContext {
                                         tile_x: (tile_no % level.tiles_across) as u32,
                                         tile_y: (tile_no / level.tiles_across) as u32,
-                                        tile_width: actual_w,
-                                        tile_height: actual_h,
+                                        tile_width: tile_w,
+                                        tile_height: tile_h,
                                     },
                                 ),
                             )?;
@@ -3265,7 +3268,7 @@ fn read_planar_tiff_chunk_bytes(
         .map_err(|err| OpenSlideError::Decode(format!("TIFF directory seek failed: {err}")))?;
     let chunk_index = u32::try_from(chunk_index_u64)
         .map_err(|_| OpenSlideError::Format("TIFF planar chunk index too large".into()))?;
-    let image = decoder.read_chunk(chunk_index).map_err(|err| {
+    let image = crate::util::read_tiff_chunk(&mut decoder, chunk_index).map_err(|err| {
         OpenSlideError::Decode(format!("TIFF planar compressed chunk decode failed: {err}"))
     })?;
     match image {
@@ -4072,7 +4075,7 @@ pub(crate) fn format_float(value: f64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::OpenSlide;
     use std::fs;
@@ -6181,5 +6184,133 @@ mod tests {
 
         let err = TiffLevel::from_directory_with_reduced_check(&tiff, 0, false).unwrap_err();
         assert!(format!("{err}").contains("too large"), "{err}");
+    }
+
+    /// Image of 3x1 pixels in two tiles of 2x2, so that the second tile has one
+    /// pixel inside of the image. Its first row is (40, 50, 60), (70, 80, 90).
+    const EDGE_TILES: [[u8; 12]; 2] = [
+        [1, 2, 3, 4, 5, 6, 200, 200, 200, 200, 200, 200],
+        [40, 50, 60, 70, 80, 90, 200, 200, 200, 200, 200, 200],
+    ];
+
+    pub(crate) fn make_edge_tiff(
+        planar_config: u16,
+        compression: u16,
+        encode: impl Fn(&[u8]) -> Vec<u8>,
+    ) -> Vec<u8> {
+        let payloads: Vec<_> = if planar_config == PLANARCONFIG_CONTIG {
+            EDGE_TILES.iter().map(|tile| encode(tile)).collect()
+        } else {
+            (0..3)
+                .flat_map(|sample| EDGE_TILES.iter().map(move |tile| (sample, tile)))
+                .map(|(sample, tile)| {
+                    encode(
+                        &tile
+                            .iter()
+                            .skip(sample)
+                            .step_by(3)
+                            .copied()
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect()
+        };
+        let mut data = make_tiled_tiff_with_options_and_compression(
+            PHOTOMETRIC_RGB,
+            planar_config,
+            (1, 1),
+            8,
+            compression,
+            &payloads,
+        );
+        // ImageWidth and ImageLength are the second and third entry
+        for (entry, value) in [(1, 3u32), (2, 1)] {
+            let offset = 8 + 2 + 12 * entry + 8;
+            data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        data
+    }
+
+    pub(crate) fn deflate(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn read_edge_tiff(name: &str, data: Vec<u8>) -> Result<RgbaImage> {
+        let path = temp_path(name);
+        fs::write(&path, data).unwrap();
+        let slide = GenericTiffSlide::open(TiffFile::open(&path).unwrap()).unwrap();
+        assert_eq!(slide.level_dimensions(0), Some((3, 1)));
+        let image = slide.read_region_rgba([Some(0), Some(1), Some(2), None], 0, 0, 0, 4, 2);
+        fs::remove_file(path).unwrap();
+        image
+    }
+
+    #[test]
+    fn edge_tiles_are_decoded_in_full_and_clipped() {
+        let jp2k_rgb = |tile: &[u8]| encoded_jpeg2000_codestream(tile, 2, 2, 3);
+        let jp2k_gray = |tile: &[u8]| encoded_jpeg2000_codestream(tile, 2, 2, 1);
+        let raw = |tile: &[u8]| tile.to_vec();
+        for (name, data) in [
+            (
+                "edge-jp2k.tif",
+                make_edge_tiff(PLANARCONFIG_CONTIG, COMPRESSION_JP2K_RGB, jp2k_rgb),
+            ),
+            (
+                "edge-jp2k-planar.tif",
+                make_edge_tiff(PLANARCONFIG_SEPARATE, COMPRESSION_JP2K_RGB, jp2k_gray),
+            ),
+            (
+                "edge-none.tif",
+                make_edge_tiff(PLANARCONFIG_CONTIG, COMPRESSION_NONE, raw),
+            ),
+            (
+                "edge-none-planar.tif",
+                make_edge_tiff(PLANARCONFIG_SEPARATE, COMPRESSION_NONE, raw),
+            ),
+            (
+                "edge-deflate.tif",
+                make_edge_tiff(PLANARCONFIG_CONTIG, COMPRESSION_ADOBE_DEFLATE, deflate),
+            ),
+            (
+                "edge-deflate-planar.tif",
+                make_edge_tiff(PLANARCONFIG_SEPARATE, COMPRESSION_ADOBE_DEFLATE, deflate),
+            ),
+        ] {
+            let image = read_edge_tiff(name, data).unwrap();
+            let pixels: Vec<_> = (0..4).map(|x| image.pixel(x, 0)).collect();
+            assert_eq!(
+                pixels,
+                [[1, 2, 3, 255], [4, 5, 6, 255], [40, 50, 60, 255], [0; 4]],
+                "{name}"
+            );
+            assert!((0..4).all(|x| image.pixel(x, 1) == [0; 4]), "{name}");
+        }
+    }
+
+    /// The rows of an edge tile have the width of the tile, not of its visible part.
+    #[test]
+    fn uncompressed_edge_tile_keeps_its_row_size() {
+        let mut data = make_edge_tiff(PLANARCONFIG_CONTIG, COMPRESSION_NONE, |tile| tile.to_vec());
+        let length = 8 + 2 + 12 * 2 + 8;
+        data[length..length + 4].copy_from_slice(&2u32.to_le_bytes());
+        let path = temp_path("edge-row.tif");
+        fs::write(&path, data).unwrap();
+        let slide = GenericTiffSlide::open(TiffFile::open(&path).unwrap()).unwrap();
+        assert_eq!(slide.read_region(0, 2, 0, 0, 1, 2).unwrap().data, [40, 200]);
+        fs::remove_file(path).unwrap();
+    }
+
+    /// Like in OpenSlide, a codestream with the size of the visible part is wrong.
+    #[test]
+    fn jpeg2000_edge_tile_of_another_size_is_an_error() {
+        let data = make_edge_tiff(PLANARCONFIG_CONTIG, COMPRESSION_JP2K_RGB, |tile| {
+            encoded_jpeg2000_codestream(&tile[..3], 1, 1, 3)
+        });
+        let err = read_edge_tiff("edge-wrong.tif", data).err().unwrap();
+        assert!(format!("{err}").contains("expected 2x2, got 1x1"), "{err}");
     }
 }
