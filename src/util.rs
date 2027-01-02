@@ -316,6 +316,9 @@ pub(crate) fn check_decoded_size(width: u32, height: u32) -> Result<()> {
 /// it, and sometimes also when it is there, although all samples have been decoded:
 /// weezl 0.1 can report `NoProgress` together with the last samples
 /// (<https://github.com/image-rs/image-tiff/issues/395>).
+///
+/// TODO: remove this, `decode_tiff_image` and `decode_lzw_chunk`, and the dependency on
+/// weezl, when a tiff release after 0.11.3 is out. Its main branch reads these files.
 pub(crate) fn decode_tiff_chunk<R: std::io::Read + std::io::Seek>(
     decoder: &mut tiff::decoder::Decoder<R>,
     chunk_index: u32,
