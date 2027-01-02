@@ -136,7 +136,10 @@ Post-change evidence:
     IDCT/upsampling/color conversion, and much smaller compositor symbols
     (`default_opaque_subtile_pixel` 3.86%, generic `paint_clipped` 3.36%).
 
-## 4. Improve Vendored `zune-jpeg` Region Paths
+## 4. Improve `zune-jpeg` Region Paths
+
+Status 2027-01-02: the modified copy of `zune-jpeg` is replaced by the published
+crate. Regions are read by rows, and reduced images are decoded whole and cropped.
 
 Confirm whether the current JPEG path decodes more data than needed.
 
@@ -150,7 +153,7 @@ Investigation points:
 - Check whether coefficient crop/transcode allocates avoidable temporary marker
   or scan buffers.
 
-Possible upstream/local API improvements:
+Possible upstream API improvements:
 
 - Decode into caller-provided output buffer.
 - Expose a reusable decode context for same-table tile series.
@@ -159,7 +162,7 @@ Possible upstream/local API improvements:
 
 Regression coverage:
 
-- Keep zune coefficient crop/transcode tests.
+- Keep the coefficient crop/transcode tests in `src/decode/jpeg_crop.rs`.
 - Add tests for repeated table-backed tile decode producing identical output
   when decoder state is reused or cached.
 - Preserve pure-Rust default build.

@@ -6,7 +6,7 @@ library links, without accepting speed regressions in common slide decode paths.
 ## Current State
 
 - JPEG decode, region decode, TIFF `JPEGTables`, and sampled file-region decode
-  route through vendored `zune-jpeg`.
+  route through `zune-jpeg`.
 - JPEG 2000 routes through `openjpeg2-pure-rs`; the old OpenJPEG C helper has
   been removed.
 - `libjpeg` is no longer linked by default. The remaining C JPEG helper is
@@ -16,10 +16,10 @@ library links, without accepting speed regressions in common slide decode paths.
   behind the default-off `native-cairo-oracle` test feature.
 - Mirax subregion `DerivedLosslessJpeg` is now unsupported until zune has
   pure-Rust coefficient crop/transcode.
-- Implementation status: the vendored zune-jpeg patch now provides that
+- Implementation status: `src/decode/jpeg_crop.rs` now provides that
   coefficient crop/transcode path, and Mirax subregion `DerivedLosslessJpeg`
-  has been restored through the pure-Rust backend. Keep the line above as the
-  original checkpoint this plan was written to resolve.
+  has been restored in pure Rust. Keep the line above as the original
+  checkpoint this plan was written to resolve.
 
 ## Work Items
 
@@ -39,10 +39,10 @@ library links, without accepting speed regressions in common slide decode paths.
      before removing the default Cairo dependency.
 
 3. Finish pure-Rust JPEG coefficient crop/transcode.
-   - Add an upstreamable zune API for MCU-aligned coefficient-domain crop that
-     emits a valid JPEG without decoding/re-encoding pixels.
+   - Done in `src/decode/jpeg_crop.rs`: an MCU-aligned coefficient-domain crop
+     that emits a valid JPEG without decoding/re-encoding pixels.
    - Restore Mirax subregion `DerivedLosslessJpeg` once this is pure Rust.
-   - Keep `native-jpeg` default-off and test-only until the zune path has
+   - Keep `native-jpeg` default-off and test-only until the Rust path has
      equivalent regression coverage, then remove the C helper entirely.
 
 4. Audit native build surfaces.

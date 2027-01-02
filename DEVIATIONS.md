@@ -193,7 +193,7 @@ Only slides with both tables are affected.
 - Upstream: libjpeg, OpenJPEG and cairo
 - Here: pure Rust JPEG, JPEG 2000 and compositing
 
-Pixels differ slightly through rounding and the blending of edges with low alpha. A region that starts between two pixels of a level is interpolated with weights in steps of 1/128 pixel; cairo rounds differently, which changes a channel by at most 3. Chroma of JPEG tiles is enlarged with the filter of libjpeg, and the decoded samples differ by at most 1, which the conversion to RGB makes up to 3. Together, pixels of the test slides differ by at most 5 in a channel. In the measurements in `README.md` the mean absolute difference per channel was below 1.0 for each test slide.
+JPEG images give the same pixels as with libjpeg-turbo, at full and reduced size. Lossy JPEG 2000 differs by at most 1. Other differences come from drawing: a region or tile that starts between two pixels of a level is interpolated with weights in steps of 1/128 pixel, and cairo rounds differently, as it does for edges with low alpha. Together, pixels of the test slides differ by at most 5 in a channel, and regions at whole positions of slides with a regular tile grid not at all. A damaged JPEG tile is an error as in OpenSlide, but when only the upper part of a tile is needed, the rows below are not decoded and damage there is not noticed.
 
 ### OPENSLIDE-D013: Single channels can be read
 - Reason: api

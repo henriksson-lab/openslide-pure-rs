@@ -2,6 +2,8 @@ pub mod bmp;
 pub mod compositor;
 pub mod jpeg;
 pub mod jpeg2000;
+pub(crate) mod jpeg_crop;
+pub(crate) mod jpeg_stream;
 pub mod jpegxr;
 pub mod png;
 
@@ -15,6 +17,8 @@ pub enum ImageFormat {
 
 use crate::error::{OpenSlideError, Result};
 use crate::pixel::{GrayImage, RgbaImage};
+use jpeg::Damage;
+use jpeg_stream::SampleColorSpace;
 use std::path::Path;
 
 static DEFAULT_JPEG2000_DECODER: jpeg2000::OpenJpegPureRustDecoder =
@@ -162,19 +166,27 @@ pub fn decode_tiff_ycbcr_rgb_libjpeg(
 ///
 /// As in OpenSlide and libtiff, the photometric tag of the directory decides
 /// whether the samples are YCbCr or RGB, not the markers of the JPEG stream.
+/// OpenSlide decodes other samples with libtiff, which accepts some damage.
 pub(crate) fn decode_tiff_jpeg_rgb(data: &[u8], photometric: u16) -> Result<(Vec<u8>, u32, u32)> {
+    let color_space = tiff_sample_color_space(photometric);
+    jpeg::decode_jpeg_tiff(data, None, color_space, Damage::in_tiff_tile(color_space))
+}
+
+fn tiff_sample_color_space(photometric: u16) -> Option<SampleColorSpace> {
     const PHOTOMETRIC_RGB: u16 = 2;
     const PHOTOMETRIC_YCBCR: u16 = 6;
     match photometric {
-        PHOTOMETRIC_RGB => jpeg::decode_jpeg_tiff_rgb_libjpeg(data),
-        PHOTOMETRIC_YCBCR => jpeg::decode_jpeg_tiff_ycbcr_rgb_libjpeg(data),
-        _ => jpeg::decode_jpeg_rgb_libjpeg(data),
+        PHOTOMETRIC_RGB => Some(SampleColorSpace::Rgb),
+        PHOTOMETRIC_YCBCR => Some(SampleColorSpace::YCbCr),
+        _ => None,
     }
 }
 
-/// As [`decode_tiff_jpeg_rgb`], as an opaque RGBA image.
+/// Decode a complete JPEG stream of an associated image in a TIFF file to an
+/// opaque image. OpenSlide reads these with libtiff.
 pub(crate) fn decode_tiff_jpeg_rgba(data: &[u8], photometric: u16) -> Result<RgbaImage> {
-    let (rgb, width, height) = decode_tiff_jpeg_rgb(data, photometric)?;
+    let color_space = tiff_sample_color_space(photometric);
+    let (rgb, width, height) = jpeg::decode_jpeg_tiff(data, None, color_space, Damage::Accept)?;
     RgbaImage::from_rgba(width, height, jpeg::rgb_to_rgba(&rgb, width, height))
 }
 
@@ -237,12 +249,9 @@ pub(crate) fn read_tiff_jpeg_directory(path: &Path, dir_index: usize) -> Result<
             continue;
         }
         let data = crate::util::read_file_range(path, offset, byte_count)?;
-        let (rgb, w, h) = match tables.as_deref().filter(|tables| !tables.is_empty()) {
-            Some(tables) => {
-                decode_tiff_jpeg_rgb(&jpeg::merge_tiff_jpeg_tables(tables, &data)?, photometric)?
-            }
-            None => decode_tiff_jpeg_rgb(&data, photometric)?,
-        };
+        let color_space = tiff_sample_color_space(photometric);
+        let (rgb, w, h) =
+            jpeg::decode_jpeg_tiff(&data, tables.as_deref(), color_space, Damage::Accept)?;
         let x = (index % across) as u32 * chunk_w;
         let y = (index / across) as u32 * chunk_h;
         let copied_w = w.min(chunk_w).min(width - x) as usize;
@@ -600,7 +609,7 @@ mod tests {
     /// The component names in the JPEG say RGB; only the TIFF tag counts.
     #[test]
     fn tiff_photometric_decides_the_jpeg_colour_space() {
-        let samples = jpeg::decode_jpeg_tiff_rgb_libjpeg(jpeg::tests::ONE_PIXEL_JPEG)
+        let samples = decode_tiff_jpeg_rgb(jpeg::tests::ONE_PIXEL_JPEG, 2)
             .unwrap()
             .0;
         let [y, cb, cr] = [0, 1, 2].map(|i| f64::from(samples[i]));

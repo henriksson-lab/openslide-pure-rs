@@ -1,4 +1,4 @@
-use std::io::{BufReader, Cursor, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Cursor, Seek, SeekFrom};
 #[cfg(all(test, feature = "native-jpeg"))]
 use std::os::raw::{c_char, c_int, c_uchar, c_uint, c_ulong};
 use std::path::Path;
@@ -6,11 +6,47 @@ use std::path::Path;
 use crate::error::{OpenSlideError, Result};
 use crate::pixel::{GrayImage, RgbaImage};
 use zune_jpeg::zune_core::colorspace::ColorSpace;
-use zune_jpeg::zune_core::options::{DecoderOptions, InputColorspaceOverride, JpegScale};
-use zune_jpeg::{
-    assemble_jpeg_with_tables, assemble_split_jpeg, encode_lossless_crop_coefficients,
-    DecodeRegion, JpegDecoder, JpegDimensions, RegionDecodeMode,
-};
+use zune_jpeg::zune_core::options::{DecoderOptions, JpegScale};
+use zune_jpeg::{JpegDecoder, ScanlineReadStatus};
+
+use super::jpeg_stream::{assemble_split_jpeg, prepare_jpeg, SampleColorSpace};
+
+/// What to do with a damaged image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Damage {
+    /// Fail. OpenSlide turns all warnings of libjpeg into errors.
+    Reject,
+    /// Decode what is possible. OpenSlide reads some images through libtiff,
+    /// which only reports the warnings of libjpeg.
+    Accept,
+}
+
+impl Damage {
+    /// For a tile of a TIFF file with the color space of its photometric tag.
+    /// OpenSlide decodes only RGB and YCbCr with libjpeg itself.
+    pub(crate) fn in_tiff_tile(color_space: Option<SampleColorSpace>) -> Self {
+        match color_space {
+            Some(_) => Self::Reject,
+            None => Self::Accept,
+        }
+    }
+}
+
+/// Options for RGB output.
+fn rgb_options(damage: Damage) -> DecoderOptions {
+    DecoderOptions::new_fast()
+        .set_strict_mode(damage == Damage::Reject)
+        .jpeg_set_out_colorspace(ColorSpace::RGB)
+}
+
+/// A rectangle to decode, in pixels of the output.
+#[derive(Clone, Copy)]
+struct Region {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
 
 #[cfg(all(test, feature = "native-jpeg"))]
 extern "C" {
@@ -53,8 +89,7 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Result<RgbaImage> {
 
 /// Read JPEG dimensions from headers without decoding pixel data.
 pub fn decode_jpeg_dimensions(data: &[u8]) -> Result<(u32, u32)> {
-    let reader = BufReader::new(Cursor::new(data));
-    let mut decoder = JpegDecoder::new(reader);
+    let mut decoder = JpegDecoder::new_with_options(Cursor::new(data), rgb_options(Damage::Reject));
     decoder
         .decode_headers()
         .map_err(|e| OpenSlideError::Decode(format!("JPEG dimensions decode failed: {e}")))?;
@@ -67,46 +102,29 @@ pub fn decode_jpeg_dimensions(data: &[u8]) -> Result<(u32, u32)> {
 /// Decode JPEG data, returning raw RGB bytes and dimensions.
 /// For 3-component JPEGs only. Does not handle alpha.
 pub fn decode_jpeg_rgb(data: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
-    let options = DecoderOptions::new_fast().jpeg_set_out_colorspace(ColorSpace::RGB);
-    let reader = BufReader::new(Cursor::new(data));
-    let mut decoder = JpegDecoder::new_with_options(reader, options);
-
-    let pixels = decoder
-        .decode()
-        .map_err(|e| OpenSlideError::Decode(format!("JPEG decode failed: {e}")))?;
-
-    let info = decoder
-        .info()
-        .ok_or_else(|| OpenSlideError::Decode("No JPEG image info".into()))?;
-
-    Ok((pixels, info.width as u32, info.height as u32))
+    decode_jpeg_rgb_with_options(data, rgb_options(Damage::Reject), "JPEG decode failed")
 }
 
 pub fn decode_jpeg_rgb_libjpeg(data: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
-    decode_jpeg_rgb_with_options(
-        data,
-        DecoderOptions::new_fast().jpeg_set_out_colorspace(ColorSpace::RGB),
-        "JPEG RGB decode failed",
-    )
+    decode_jpeg_rgb(data)
 }
 
 pub fn decode_jpeg_tiff_ycbcr_rgb_libjpeg(data: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
-    let options = DecoderOptions::new_fast()
-        .jpeg_set_input_colorspace_override(InputColorspaceOverride::Force(ColorSpace::YCbCr))
-        .jpeg_set_out_colorspace(ColorSpace::BGRA);
-    let (bgra, width, height) =
-        decode_jpeg_rgb_with_options(data, options, "TIFF YCbCr JPEG RGB decode failed")?;
-    Ok((bgra_to_rgb(&bgra), width, height))
+    decode_jpeg_tiff(data, None, Some(SampleColorSpace::YCbCr), Damage::Reject)
 }
 
-/// Decode a JPEG whose samples are RGB already, whatever its markers say.
-pub(crate) fn decode_jpeg_tiff_rgb_libjpeg(data: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
+/// Decode a JPEG stream of a TIFF file, with the tables and the color space that
+/// the tags give.
+pub(crate) fn decode_jpeg_tiff(
+    data: &[u8],
+    tables: Option<&[u8]>,
+    color_space: Option<SampleColorSpace>,
+    damage: Damage,
+) -> Result<(Vec<u8>, u32, u32)> {
     decode_jpeg_rgb_with_options(
-        data,
-        DecoderOptions::new_fast()
-            .jpeg_set_input_colorspace_override(InputColorspaceOverride::Force(ColorSpace::RGB))
-            .jpeg_set_out_colorspace(ColorSpace::RGB),
-        "TIFF RGB JPEG decode failed",
+        &prepare_jpeg(data, tables, color_space)?,
+        rgb_options(damage),
+        "TIFF JPEG decode failed",
     )
 }
 
@@ -115,30 +133,21 @@ fn decode_jpeg_rgb_with_options(
     options: DecoderOptions,
     context: &str,
 ) -> Result<(Vec<u8>, u32, u32)> {
-    let reader = BufReader::new(Cursor::new(data));
-    let mut decoder = JpegDecoder::new_with_options(reader, options);
+    let mut decoder = JpegDecoder::new_with_options(Cursor::new(data), options);
     let pixels = decoder
         .decode()
         .map_err(|e| OpenSlideError::Decode(format!("{context}: {e}")))?;
     let (width, height) = decoder
-        .dimensions()
-        .or_else(|| {
-            decoder
-                .info()
-                .map(|info| (info.width as usize, info.height as usize))
-        })
+        .output_dimensions()
         .ok_or_else(|| OpenSlideError::Decode("No JPEG image info".into()))?;
     Ok((pixels, width as u32, height as u32))
 }
 
-fn jpeg_options_for_color_space(jpeg_color_space: i32) -> Result<DecoderOptions> {
-    let options = DecoderOptions::new_fast();
+fn color_space_override(jpeg_color_space: i32) -> Result<Option<SampleColorSpace>> {
     match jpeg_color_space {
-        0 => Ok(options),
-        1 => Ok(options
-            .jpeg_set_input_colorspace_override(InputColorspaceOverride::Force(ColorSpace::RGB))),
-        2 => Ok(options
-            .jpeg_set_input_colorspace_override(InputColorspaceOverride::Force(ColorSpace::YCbCr))),
+        0 => Ok(None),
+        1 => Ok(Some(SampleColorSpace::Rgb)),
+        2 => Ok(Some(SampleColorSpace::YCbCr)),
         other => Err(OpenSlideError::InvalidArgument(format!(
             "unsupported JPEG color space override {other}"
         ))),
@@ -161,7 +170,7 @@ pub fn decode_jpeg_rgb_region(
         y,
         w,
         h,
-        DecoderOptions::new_fast().jpeg_set_out_colorspace(ColorSpace::RGB),
+        rgb_options(Damage::Reject),
         "JPEG RGB crop decode failed",
     )?;
     Ok((rgb, w, h))
@@ -176,42 +185,74 @@ fn decode_jpeg_region_with_options(
     options: DecoderOptions,
     context: &str,
 ) -> Result<Vec<u8>> {
-    let reader = BufReader::new(Cursor::new(data));
-    let mut decoder = JpegDecoder::new_with_options(reader, options);
-    let region = DecodeRegion {
-        x: x as usize,
-        y: y as usize,
-        width: w as usize,
-        height: h as usize,
-    };
-    decoder
-        .decode_region(region, RegionDecodeMode::BestEffort)
+    decode_region(Cursor::new(data), Region { x, y, w, h }, options)
         .map_err(|e| OpenSlideError::Decode(format!("{context}: {e}")))
 }
 
-pub(crate) fn merge_tiff_jpeg_tables(tables: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-    let mut assembled = Vec::with_capacity(data.len().saturating_add(tables.len()));
-    assemble_jpeg_with_tables(tables, data, &mut assembled)
-        .map_err(|e| OpenSlideError::Decode(format!("TIFF JPEG table assembly failed: {e}")))?;
-    Ok(assembled)
-}
-
-fn decode_tiff_jpeg_region_with_options(
-    data: &[u8],
-    tables: Option<&[u8]>,
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
+/// Decode a rectangle, tightly packed.
+///
+/// The rows below the rectangle are usually not decoded, so damage in them is not
+/// seen.
+fn decode_region<R: BufRead + Seek>(
+    reader: R,
+    region: Region,
     options: DecoderOptions,
-    context: &str,
-) -> Result<Vec<u8>> {
-    if let Some(tables) = tables.filter(|tables| !tables.is_empty()) {
-        let assembled = merge_tiff_jpeg_tables(tables, data)?;
-        decode_jpeg_region_with_options(&assembled, x, y, w, h, options, context)
-    } else {
-        decode_jpeg_region_with_options(data, x, y, w, h, options, context)
+) -> std::result::Result<Vec<u8>, String> {
+    // libjpeg upsamples up to four MCU rows of 9 samples at a time
+    const ROWS: usize = 36;
+    const COMPONENTS: usize = 3;
+    // Reading by rows stops at missing data, which is to be accepted if not strict.
+    let whole = options.jpeg_get_scale().is_some() || !options.strict_mode();
+    let mut decoder = JpegDecoder::new_with_options(reader, options);
+    decoder.decode_headers().map_err(|e| e.to_string())?;
+    let (width, height) = decoder.output_dimensions().ok_or("no image size")?;
+    let [x, y, w, h] = [region.x, region.y, region.w, region.h].map(|value| value as usize);
+    let inside = |start: usize, size: usize, limit: usize| {
+        size > 0 && start.checked_add(size).is_some_and(|end| end <= limit)
+    };
+    if !inside(x, w, width) || !inside(y, h, height) {
+        return Err("region is empty or outside the image".into());
     }
+    let stride = width * COMPONENTS;
+    let columns = x * COMPONENTS..(x + w) * COMPONENTS;
+
+    if whole || (w, h) == (width, height) {
+        let pixels = decoder.decode().map_err(|e| e.to_string())?;
+        if (w, h) == (width, height) {
+            return Ok(pixels);
+        }
+        let rows = pixels.chunks_exact(stride).skip(y).take(h);
+        return Ok(rows
+            .flat_map(|row| &row[columns.clone()])
+            .copied()
+            .collect());
+    }
+
+    let mut rows = decoder.scanline_output();
+    rows.start().map_err(|e| e.to_string())?;
+    let mut skipped = 0;
+    while skipped < y {
+        match rows.skip_scanlines(y - skipped) {
+            Ok(ScanlineReadStatus::RowsProcessed { rows: 1.. }) => {}
+            Ok(_) => return Err("image data is truncated".into()),
+            Err(e) => return Err(e.to_string()),
+        }
+        skipped = rows.output_scanline();
+    }
+    let mut out = Vec::with_capacity(columns.len() * h);
+    let mut buffer = vec![0; stride * ROWS.min(h)];
+    while rows.output_scanline() < y + h {
+        let wanted = (y + h - rows.output_scanline()).min(ROWS);
+        let count = match rows.read_scanlines(&mut buffer[..wanted * stride], stride) {
+            Ok(ScanlineReadStatus::RowsProcessed { rows: rows @ 1.. }) => rows,
+            Ok(_) => return Err("image data is truncated".into()),
+            Err(e) => return Err(e.to_string()),
+        };
+        for row in buffer.chunks_exact(stride).take(count) {
+            out.extend_from_slice(&row[columns.clone()]);
+        }
+    }
+    Ok(out)
 }
 
 fn decode_split_jpeg_rgb(
@@ -229,38 +270,17 @@ fn decode_split_jpeg_rgb(
     let sof_offset = usize::try_from(sof_offset)
         .map_err(|_| OpenSlideError::Decode("JPEG SOF offset does not fit usize".into()))?;
 
-    let mut assembled =
-        Vec::with_capacity(header.len().saturating_add(data.len()).saturating_add(2));
-    assemble_split_jpeg(
-        header,
-        data,
-        sof_offset,
-        JpegDimensions { width, height },
-        &mut assembled,
-    )
-    .map_err(|e| OpenSlideError::Decode(format!("JPEG range assembly failed: {e}")))?;
-
-    let scale = jpeg_scale_from_denom(scale_denom)?;
-    let options = DecoderOptions::new_fast()
-        .jpeg_set_out_colorspace(ColorSpace::RGB)
-        .jpeg_set_scale(scale);
-    let reader = BufReader::new(Cursor::new(&assembled));
-    let mut decoder = JpegDecoder::new_with_options(reader, options);
-    let rgb = decoder
-        .decode()
-        .map_err(|e| OpenSlideError::Decode(format!("JPEG range RGB decode failed: {e}")))?;
-    let denom = scale.denominator() as u32;
-    let out_w = tile_w.div_ceil(denom).max(1);
-    let out_h = tile_h.div_ceil(denom).max(1);
-    Ok((rgb, out_w, out_h))
+    let assembled = assemble_split_jpeg(header, data, sof_offset, width, height)?;
+    let options = rgb_options(Damage::Reject).jpeg_set_scale(jpeg_scale_from_denom(scale_denom)?);
+    decode_jpeg_rgb_with_options(&assembled, options, "JPEG range RGB decode failed")
 }
 
-fn jpeg_scale_from_denom(scale_denom: u32) -> Result<JpegScale> {
-    match scale_denom.max(1) {
-        1 => Ok(JpegScale::Full),
-        2 => Ok(JpegScale::Half),
-        4 => Ok(JpegScale::Quarter),
-        8 => Ok(JpegScale::Eighth),
+fn jpeg_scale_from_denom(scale_denom: u32) -> Result<Option<JpegScale>> {
+    match scale_denom {
+        0 | 1 => Ok(None),
+        2 => Ok(Some(JpegScale::Half)),
+        4 => Ok(Some(JpegScale::Quarter)),
+        8 => Ok(Some(JpegScale::Eighth)),
         other => Err(OpenSlideError::InvalidArgument(format!(
             "unsupported JPEG scale denominator {other}"
         ))),
@@ -287,16 +307,6 @@ fn floor_to_i64(value: f64) -> i64 {
     } else {
         truncated
     }
-}
-
-fn bgra_to_rgb(bgra: &[u8]) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity(bgra.len() / 4 * 3);
-    for pixel in bgra.as_chunks::<4>().0.iter() {
-        rgb.push(pixel[2]);
-        rgb.push(pixel[1]);
-        rgb.push(pixel[0]);
-    }
-    rgb
 }
 
 fn rgb_region_to_gray(rgb: Vec<u8>, width: u32, height: u32, channel: u32) -> GrayImage {
@@ -337,16 +347,7 @@ fn decode_jpeg_region_from_seeked_file(
 ) -> Result<Vec<u8>> {
     let mut file = crate::util::_openslide_fopen(path)?;
     file.seek(SeekFrom::Start(offset))?;
-    let reader = BufReader::new(file);
-    let mut decoder = JpegDecoder::new_with_options(reader, options);
-    let region = DecodeRegion {
-        x: x as usize,
-        y: y as usize,
-        width: w as usize,
-        height: h as usize,
-    };
-    decoder
-        .decode_region(region, RegionDecodeMode::BestEffort)
+    decode_region(BufReader::new(file), Region { x, y, w, h }, options)
         .map_err(|e| OpenSlideError::Decode(format!("{context}: {e}")))
 }
 
@@ -372,11 +373,7 @@ pub fn decode_jpeg_bgra_rgb_region_with_color_space(
         return Ok((Vec::new(), w, h));
     }
 
-    let options =
-        jpeg_options_for_color_space(jpeg_color_space)?.jpeg_set_out_colorspace(ColorSpace::RGB);
-    let rgb =
-        decode_jpeg_region_with_options(data, x, y, w, h, options, "JPEG BGRA crop decode failed")?;
-    Ok((rgb, w, h))
+    decode_jpeg_tiff_bgra_rgb_region(data, None, x, y, w, h, jpeg_color_space)
 }
 
 pub fn decode_jpeg_tiff_bgra_rgb_region(
@@ -392,17 +389,16 @@ pub fn decode_jpeg_tiff_bgra_rgb_region(
         return Ok((Vec::new(), w, h));
     }
 
-    let options =
-        jpeg_options_for_color_space(jpeg_color_space)?.jpeg_set_out_colorspace(ColorSpace::RGB);
-    let rgb = decode_tiff_jpeg_region_with_options(
-        data,
-        tables,
+    let color_space = color_space_override(jpeg_color_space)?;
+    let damage = Damage::in_tiff_tile(color_space);
+    let rgb = decode_jpeg_region_with_options(
+        &prepare_jpeg(data, tables, color_space)?,
         x,
         y,
         w,
         h,
-        options,
-        "TIFF JPEG BGRA crop decode failed",
+        rgb_options(damage),
+        "TIFF JPEG crop decode failed",
     )?;
     Ok((rgb, w, h))
 }
@@ -519,7 +515,7 @@ pub fn decode_jpeg_channel_region(
         y,
         w,
         h,
-        DecoderOptions::new_fast().jpeg_set_out_colorspace(ColorSpace::RGB),
+        rgb_options(Damage::Reject),
         "JPEG crop decode failed",
     )?;
     Ok(rgb_region_to_gray(rgb, w, h, channel))
@@ -565,7 +561,7 @@ pub fn decode_jpeg_rgb_region_from_file(
         y,
         w,
         h,
-        DecoderOptions::new_fast().jpeg_set_out_colorspace(ColorSpace::RGB),
+        rgb_options(Damage::Reject),
         "JPEG file RGB crop decode failed",
     )?;
     Ok((rgb, w, h))
@@ -613,22 +609,14 @@ pub fn decode_jpeg_sampled_rgb_region_from_file(
                     .ok_or_else(|| {
                         OpenSlideError::Decode("JPEG sampled RGB scaled y overflows".into())
                     })?;
-                let region = DecodeRegion {
-                    x: scaled_x0,
-                    y: scaled_y0,
-                    width: out_w as usize,
-                    height: out_h as usize,
-                };
-                let options = DecoderOptions::new_fast()
-                    .jpeg_set_out_colorspace(ColorSpace::RGB)
-                    .jpeg_set_scale(scale);
+                let options = rgb_options(Damage::Reject).jpeg_set_scale(scale);
                 if let Ok(sampled) = decode_jpeg_region_from_seeked_file(
                     path,
                     offset,
-                    region.x as u32,
-                    region.y as u32,
-                    region.width as u32,
-                    region.height as u32,
+                    scaled_x0 as u32,
+                    scaled_y0 as u32,
+                    out_w,
+                    out_h,
                     options,
                     "JPEG scaled sampled RGB decode failed",
                 ) {
@@ -645,7 +633,7 @@ pub fn decode_jpeg_sampled_rgb_region_from_file(
         y,
         w,
         h,
-        DecoderOptions::new_fast().jpeg_set_out_colorspace(ColorSpace::RGB),
+        rgb_options(Damage::Reject),
         "JPEG sampled RGB crop decode failed",
     )?;
     let crop_w = w;
@@ -662,24 +650,6 @@ pub fn decode_jpeg_sampled_rgb_region_from_file(
         }
     }
     Ok((rgb, out_w, out_h))
-}
-
-/// Produce a standalone JPEG crop without decoding/re-encoding pixels.
-///
-/// The crop origin must be aligned to the source MCU grid. This pure-Rust path
-/// currently supports baseline Huffman JPEGs that zune-jpeg can transcode in the
-/// coefficient domain.
-pub(crate) fn lossless_crop_jpeg(data: &[u8], x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>> {
-    let mut decoder = JpegDecoder::new(Cursor::new(data));
-    let coefficients = decoder
-        .decode_lossless_crop_coefficients(x as usize, y as usize, w as usize, h as usize)
-        .map_err(|e| {
-            OpenSlideError::UnsupportedFormat(format!("JPEG lossless crop unsupported: {e}"))
-        })?;
-    let mut out = Vec::new();
-    encode_lossless_crop_coefficients(&coefficients, &mut out)
-        .map_err(|e| OpenSlideError::Decode(format!("JPEG lossless crop encode failed: {e}")))?;
-    Ok(out)
 }
 
 /// Produce a standalone JPEG crop using libjpeg's coefficient-domain
@@ -796,8 +766,9 @@ pub fn rgb_to_rgba(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::decode::jpeg_crop::lossless_crop_jpeg;
+    use crate::decode::jpeg_crop::tests::synthetic_jpeg;
     use std::fs;
-    use zune_jpeg::JpegHuffmanTableClass;
 
     // Minimal 1x1 RGB JPEG (3-component, same as used in the C code for testing)
     pub(crate) const ONE_PIXEL_JPEG: &[u8] = &[
@@ -843,6 +814,82 @@ pub(crate) mod tests {
         assert_eq!(w, 1);
         assert_eq!(h, 1);
         assert_eq!(rgb.len(), 3);
+    }
+
+    const SAMPLED: [&[(u8, u8)]; 4] = [
+        &[(1, 1)],
+        &[(1, 1), (1, 1), (1, 1)],
+        &[(2, 1), (1, 1), (1, 1)],
+        &[(2, 2), (1, 1), (1, 1)],
+    ];
+
+    fn crop_rgb(rgb: &[u8], width: u32, [x, y, w, h]: [u32; 4]) -> Vec<u8> {
+        (y..y + h)
+            .flat_map(|row| {
+                let start = (row * width + x) as usize * 3;
+                &rgb[start..start + w as usize * 3]
+            })
+            .copied()
+            .collect()
+    }
+
+    #[test]
+    fn region_matches_the_whole_image() {
+        for sampling in SAMPLED {
+            let jpeg = synthetic_jpeg(77, 69, sampling);
+            let (full, width, _) = decode_jpeg_rgb(&jpeg).unwrap();
+            for damage in [Damage::Reject, Damage::Accept] {
+                for [x, y, w, h] in [
+                    [0, 0, 77, 69],
+                    [0, 0, 1, 1],
+                    [76, 68, 1, 1],
+                    [0, 5, 77, 60],
+                    [13, 17, 40, 45],
+                ] {
+                    let region = Region { x, y, w, h };
+                    let rgb = decode_region(Cursor::new(&jpeg), region, rgb_options(damage));
+                    assert!(
+                        rgb.unwrap() == crop_rgb(&full, width, [x, y, w, h]),
+                        "{sampling:?} {x},{y} {w}x{h}"
+                    );
+                }
+            }
+            for [x, y, w, h] in [[77, 0, 1, 1], [0, 1, 1, 69], [u32::MAX, 0, 2, 1]] {
+                assert!(decode_jpeg_rgb_region(&jpeg, x, y, w, h).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn region_of_a_smaller_image_is_inside_its_rounded_up_size() {
+        let jpeg = synthetic_jpeg(77, 69, &[(2, 2), (1, 1), (1, 1)]);
+        for denominator in [2, 4, 8] {
+            let scale = jpeg_scale_from_denom(denominator).unwrap();
+            let options = || rgb_options(Damage::Reject).jpeg_set_scale(scale);
+            let (full, width, height) =
+                decode_jpeg_rgb_with_options(&jpeg, options(), "test").unwrap();
+            assert_eq!(width, 77u32.div_ceil(denominator));
+            assert_eq!(height, 69u32.div_ceil(denominator));
+            let decode =
+                |x, y, w, h| decode_region(Cursor::new(&jpeg), Region { x, y, w, h }, options());
+            let (w, h) = (width - 3, height - 2);
+            assert!(decode(3, 2, w, h).unwrap() == crop_rgb(&full, width, [3, 2, w, h]));
+            assert!(decode(3, 2, w + 1, h).is_err());
+        }
+    }
+
+    /// OpenSlide fails on a warning of libjpeg, but libtiff does not.
+    #[test]
+    fn truncated_data_is_accepted_only_like_libtiff() {
+        let jpeg = synthetic_jpeg(64, 64, &[(1, 1), (1, 1), (1, 1)]);
+        let (full, ..) = decode_jpeg_rgb(&jpeg).unwrap();
+        let jpeg = &jpeg[..jpeg.len() * 3 / 4];
+        assert!(decode_jpeg_rgb(jpeg).is_err());
+        assert!(decode_jpeg_rgb_region(jpeg, 0, 0, 60, 64).is_err());
+        assert!(decode_jpeg_tiff_bgra_rgb_region(jpeg, None, 0, 0, 60, 64, 2).is_err());
+        let (rgb, ..) = decode_jpeg_tiff_bgra_rgb_region(jpeg, None, 0, 0, 64, 64, 0).unwrap();
+        assert_eq!(rgb.len(), full.len());
+        assert!(rgb[..64 * 3 * 16] == full[..64 * 3 * 16]);
     }
 
     #[test]
@@ -943,30 +990,17 @@ pub(crate) mod tests {
     #[test]
     fn lossless_crop_jpeg_extracts_mcu_aligned_region() {
         let (jpeg, _) = generated_multimcu_jpeg();
+        let native = lossless_crop_jpeg_native(&jpeg, 16, 0, 16, 16).unwrap();
+        let (native, ..) = decode_jpeg_rgb_libjpeg(&native).unwrap();
         let cropped = lossless_crop_jpeg(&jpeg, 16, 0, 16, 16).unwrap();
-        assert_eq!(decode_jpeg_dimensions(&cropped).unwrap(), (16, 16));
+        let (cropped, width, height) = decode_jpeg_rgb_libjpeg(&cropped).unwrap();
+        assert_eq!((width, height), (16, 16));
+        assert_eq!(cropped, native);
 
+        // The chroma at the edges is enlarged without the samples outside.
         let (full, full_w, _) = decode_jpeg_rgb_libjpeg(&jpeg).unwrap();
-        let expected = crop_rgb(&full, full_w, 16, 0, 16, 16);
-        let (expected_w, expected_h) = (16, 16);
-        let (actual, actual_w, actual_h) = decode_jpeg_rgb_libjpeg(&cropped).unwrap();
-        assert_eq!((actual_w, actual_h), (expected_w, expected_h));
-        assert_eq!(actual, expected);
-    }
-
-    #[cfg(feature = "native-jpeg")]
-    #[test]
-    fn native_lossless_crop_jpeg_extracts_mcu_aligned_region() {
-        let (jpeg, _) = generated_multimcu_jpeg();
-        let cropped = lossless_crop_jpeg_native(&jpeg, 16, 0, 16, 16).unwrap();
-        assert_eq!(decode_jpeg_dimensions(&cropped).unwrap(), (16, 16));
-
-        let (full, full_w, _) = decode_jpeg_rgb_libjpeg(&jpeg).unwrap();
-        let expected = crop_rgb(&full, full_w, 16, 0, 16, 16);
-        let (expected_w, expected_h) = (16, 16);
-        let (actual, actual_w, actual_h) = decode_jpeg_rgb_libjpeg(&cropped).unwrap();
-        assert_eq!((actual_w, actual_h), (expected_w, expected_h));
-        assert_eq!(actual, expected);
+        let inner = crop_rgb(&cropped, width, [1, 0, 14, 16]);
+        assert_eq!(inner, crop_rgb(&full, full_w, [17, 0, 14, 16]));
     }
 
     #[cfg(feature = "native-jpeg")]
@@ -975,200 +1009,6 @@ pub(crate) mod tests {
         let (jpeg, _) = generated_multimcu_jpeg();
         let err = lossless_crop_jpeg(&jpeg, 1, 0, 16, 16).unwrap_err();
         assert!(format!("{err}").contains("MCU-aligned"));
-    }
-
-    #[test]
-    fn zune_lossless_crop_validation_accepts_whole_image() {
-        let mut decoder = JpegDecoder::new(Cursor::new(ONE_PIXEL_JPEG));
-        let info = decoder.validate_lossless_crop(0, 0, 1, 1).unwrap();
-
-        assert_eq!((info.x, info.y, info.width, info.height), (0, 0, 1, 1));
-        assert!(info.mcu_width >= 8);
-        assert!(info.mcu_height >= 8);
-        assert_eq!(info.components.len(), 3);
-        assert!(info
-            .components
-            .iter()
-            .all(|component| component.src_col_blocks == 0 && component.src_row_blocks == 0));
-    }
-
-    #[cfg(feature = "native-jpeg")]
-    #[test]
-    fn zune_lossless_crop_validation_reports_component_block_geometry() {
-        let (jpeg, _) = generated_multimcu_jpeg();
-        let mut decoder = JpegDecoder::new(Cursor::new(&jpeg));
-        let info = decoder.validate_lossless_crop(16, 0, 16, 16).unwrap();
-
-        assert_eq!((info.mcu_width, info.mcu_height), (16, 16));
-        assert_eq!((info.x, info.y, info.width, info.height), (16, 0, 16, 16));
-        assert_eq!(info.components.len(), 3);
-        assert_eq!(info.components[0].src_col_blocks, 2);
-        assert_eq!(info.components[0].dst_width_blocks, 2);
-        assert_eq!(info.components[1].src_col_blocks, 1);
-        assert_eq!(info.components[1].dst_width_blocks, 1);
-        assert_eq!(info.components[2].src_col_blocks, 1);
-        assert_eq!(info.components[2].dst_width_blocks, 1);
-    }
-
-    #[cfg(feature = "native-jpeg")]
-    #[test]
-    fn zune_lossless_crop_validation_rejects_non_mcu_aligned_origin() {
-        let (jpeg, _) = generated_multimcu_jpeg();
-        let mut decoder = JpegDecoder::new(Cursor::new(&jpeg));
-        let err = decoder.validate_lossless_crop(1, 0, 16, 16).unwrap_err();
-
-        assert!(format!("{err}").contains("MCU-aligned"));
-    }
-
-    #[test]
-    fn zune_lossless_crop_coefficients_extract_whole_image_blocks() {
-        let mut decoder = JpegDecoder::new(Cursor::new(ONE_PIXEL_JPEG));
-        let coefficients = decoder
-            .decode_lossless_crop_coefficients(0, 0, 1, 1)
-            .unwrap();
-
-        assert_eq!(
-            (
-                coefficients.info.x,
-                coefficients.info.y,
-                coefficients.info.width,
-                coefficients.info.height
-            ),
-            (0, 0, 1, 1)
-        );
-        assert_eq!(coefficients.metadata.width, 1);
-        assert_eq!(coefficients.metadata.height, 1);
-        assert!(!coefficients.quantization_tables.is_empty());
-        assert!(!coefficients.huffman_tables.is_empty());
-        assert_eq!(coefficients.components.len(), 3);
-        assert!(coefficients.components.iter().all(|component| {
-            component.width_blocks == 1
-                && component.height_blocks == 1
-                && component.blocks.len() == 1
-        }));
-    }
-
-    #[cfg(feature = "native-jpeg")]
-    #[test]
-    fn zune_lossless_crop_coefficients_extract_multimcu_region_blocks() {
-        let (jpeg, _) = generated_multimcu_jpeg();
-        let mut decoder = JpegDecoder::new(Cursor::new(&jpeg));
-        let coefficients = decoder
-            .decode_lossless_crop_coefficients(16, 0, 16, 16)
-            .unwrap();
-
-        assert_eq!(coefficients.info.components.len(), 3);
-        assert_eq!(coefficients.components[0].width_blocks, 2);
-        assert_eq!(coefficients.components[0].height_blocks, 2);
-        assert_eq!(coefficients.components[0].blocks.len(), 4);
-        assert_eq!(coefficients.components[1].width_blocks, 1);
-        assert_eq!(coefficients.components[1].height_blocks, 1);
-        assert_eq!(coefficients.components[1].blocks.len(), 1);
-        assert_eq!(coefficients.components[2].width_blocks, 1);
-        assert_eq!(coefficients.components[2].height_blocks, 1);
-        assert_eq!(coefficients.components[2].blocks.len(), 1);
-    }
-
-    #[test]
-    fn zune_huffman_table_snapshots_match_dht_markers() {
-        let mut decoder = JpegDecoder::new(Cursor::new(ONE_PIXEL_JPEG));
-        decoder.decode_headers().unwrap();
-        let tables = decoder.huffman_tables().unwrap();
-        let marker_tables = dht_tables_for_test(ONE_PIXEL_JPEG);
-
-        assert_eq!(tables.len(), marker_tables.len());
-        for table in tables {
-            assert!(marker_tables.iter().any(|marker_table| {
-                table.class == marker_table.0
-                    && table.index == marker_table.1
-                    && table.code_counts == marker_table.2
-                    && table.values == marker_table.3
-            }));
-        }
-    }
-
-    #[cfg(feature = "native-jpeg")]
-    #[test]
-    fn zune_huffman_table_snapshots_cover_generated_multimcu_jpeg() {
-        let (jpeg, _) = generated_multimcu_jpeg();
-        let mut decoder = JpegDecoder::new(Cursor::new(&jpeg));
-        decoder.decode_headers().unwrap();
-        let tables = decoder.huffman_tables().unwrap();
-        let marker_tables = dht_tables_for_test(&jpeg);
-
-        assert_eq!(tables.len(), marker_tables.len());
-        assert!(tables
-            .iter()
-            .any(|table| table.class == JpegHuffmanTableClass::Dc && table.index == 0));
-        assert!(tables
-            .iter()
-            .any(|table| table.class == JpegHuffmanTableClass::Ac && table.index == 0));
-        for table in tables {
-            assert_eq!(
-                table.values.len(),
-                table.code_counts.iter().map(|&count| count as usize).sum()
-            );
-            assert!(marker_tables.iter().any(|marker_table| {
-                table.class == marker_table.0
-                    && table.index == marker_table.1
-                    && table.code_counts == marker_table.2
-                    && table.values == marker_table.3
-            }));
-        }
-    }
-
-    #[test]
-    fn zune_quantization_table_snapshots_match_dqt_markers() {
-        let mut decoder = JpegDecoder::new(Cursor::new(ONE_PIXEL_JPEG));
-        decoder.decode_headers().unwrap();
-        let tables = decoder.quantization_tables().unwrap();
-        let marker_tables = dqt_tables_for_test(ONE_PIXEL_JPEG);
-
-        assert_eq!(tables.len(), marker_tables.len());
-        for table in tables {
-            assert!(marker_tables.iter().any(|marker_table| {
-                table.index == marker_table.0
-                    && table.precision == marker_table.1
-                    && table.values == marker_table.2
-            }));
-        }
-    }
-
-    #[test]
-    fn zune_transcode_metadata_matches_sof_and_sos_markers() {
-        let mut decoder = JpegDecoder::new(Cursor::new(ONE_PIXEL_JPEG));
-        decoder.decode_headers().unwrap();
-        let metadata = decoder.transcode_metadata().unwrap();
-        let marker_metadata = sof_sos_metadata_for_test(ONE_PIXEL_JPEG);
-
-        assert_eq!(metadata.sof_marker, marker_metadata.sof_marker);
-        assert_eq!(metadata.precision, marker_metadata.precision);
-        assert_eq!(metadata.width, marker_metadata.width);
-        assert_eq!(metadata.height, marker_metadata.height);
-        assert_eq!(metadata.components.len(), marker_metadata.components.len());
-        for (component, expected) in metadata.components.iter().zip(&marker_metadata.components) {
-            assert_eq!(component.id, expected.0);
-            assert_eq!(component.horizontal_sample, expected.1);
-            assert_eq!(component.vertical_sample, expected.2);
-            assert_eq!(component.quantization_table, expected.3);
-        }
-        assert_eq!(
-            metadata.scan_components.len(),
-            marker_metadata.scan_components.len()
-        );
-        for (component, expected) in metadata
-            .scan_components
-            .iter()
-            .zip(&marker_metadata.scan_components)
-        {
-            assert_eq!(component.id, expected.0);
-            assert_eq!(component.dc_huffman_table, expected.1);
-            assert_eq!(component.ac_huffman_table, expected.2);
-        }
-        assert_eq!(metadata.spectral_start, marker_metadata.spectral_start);
-        assert_eq!(metadata.spectral_end, marker_metadata.spectral_end);
-        assert_eq!(metadata.successive_high, marker_metadata.successive_high);
-        assert_eq!(metadata.successive_low, marker_metadata.successive_low);
     }
 
     #[test]
@@ -1186,7 +1026,7 @@ pub(crate) mod tests {
         let (jpeg, _) = generated_multimcu_jpeg();
         let (tables, tile) = split_jpeg_tables_for_test(&jpeg);
         let (full, full_w, _) = decode_jpeg_rgb_libjpeg(&jpeg).unwrap();
-        let expected = crop_rgb(&full, full_w, 3, 2, 11, 7);
+        let expected = crop_rgb(&full, full_w, [3, 2, 11, 7]);
 
         let (actual, actual_w, actual_h) =
             decode_jpeg_tiff_bgra_rgb_region(&tile, Some(&tables), 3, 2, 11, 7, 0).unwrap();
@@ -1200,35 +1040,14 @@ pub(crate) mod tests {
     fn tiff_jpeg_tables_region_decode_preserves_input_colorspace_override() {
         let (jpeg, _) = generated_multimcu_jpeg();
         let (tables, tile) = split_jpeg_tables_for_test(&jpeg);
-        let (full, full_w, _) = decode_jpeg_rgb_with_options(
-            &jpeg,
-            DecoderOptions::new_fast()
-                .jpeg_set_input_colorspace_override(InputColorspaceOverride::Force(
-                    ColorSpace::YCbCr,
-                ))
-                .jpeg_set_out_colorspace(ColorSpace::RGB),
-            "test JPEG decode failed",
-        )
-        .unwrap();
-        let expected = crop_rgb(&full, full_w, 4, 1, 9, 6);
+        let (full, full_w, _) = decode_jpeg_tiff_ycbcr_rgb_libjpeg(&jpeg).unwrap();
+        let expected = crop_rgb(&full, full_w, [4, 1, 9, 6]);
 
         let (actual, actual_w, actual_h) =
             decode_jpeg_tiff_bgra_rgb_region(&tile, Some(&tables), 4, 1, 9, 6, 2).unwrap();
 
         assert_eq!((actual_w, actual_h), (9, 6));
         assert_eq!(actual, expected);
-    }
-
-    #[cfg(feature = "native-jpeg")]
-    fn crop_rgb(rgb: &[u8], width: u32, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
-        let mut out = vec![0; w as usize * h as usize * 3];
-        for row in 0..h {
-            let src = ((y + row) as usize * width as usize + x as usize) * 3;
-            let dst = row as usize * w as usize * 3;
-            let len = w as usize * 3;
-            out[dst..dst + len].copy_from_slice(&rgb[src..src + len]);
-        }
-        out
     }
 
     fn jpeg_range_positions(data: &[u8]) -> (u64, u64) {
@@ -1301,203 +1120,6 @@ pub(crate) mod tests {
     fn has_test_marker(data: &[u8], marker: u8) -> bool {
         data.windows(2)
             .any(|window| window[0] == 0xff && window[1] == marker)
-    }
-
-    fn dht_tables_for_test(data: &[u8]) -> Vec<(JpegHuffmanTableClass, usize, [u8; 16], Vec<u8>)> {
-        let mut tables = Vec::new();
-        let mut pos = 2usize;
-        while pos + 4 <= data.len() {
-            assert_eq!(data[pos], 0xff);
-            while pos < data.len() && data[pos] == 0xff {
-                pos += 1;
-            }
-            let marker = data[pos];
-            pos += 1;
-            if marker == 0xd9 {
-                break;
-            }
-            if (0xd0..=0xd7).contains(&marker) || marker == 0x01 {
-                continue;
-            }
-            let len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
-            let end = pos + len;
-            if marker == 0xda {
-                break;
-            }
-            if marker == 0xc4 {
-                let mut cursor = pos + 2;
-                while cursor < end {
-                    let info = data[cursor];
-                    cursor += 1;
-                    let class = match info >> 4 {
-                        0 => JpegHuffmanTableClass::Dc,
-                        1 => JpegHuffmanTableClass::Ac,
-                        other => panic!("invalid DHT class {other}"),
-                    };
-                    let index = (info & 0x0f) as usize;
-                    let mut code_counts = [0; 16];
-                    code_counts.copy_from_slice(&data[cursor..cursor + 16]);
-                    cursor += 16;
-                    let value_count = code_counts
-                        .iter()
-                        .map(|&count| count as usize)
-                        .sum::<usize>();
-                    let values = data[cursor..cursor + value_count].to_vec();
-                    cursor += value_count;
-                    tables.push((class, index, code_counts, values));
-                }
-            }
-            pos = end;
-        }
-        tables
-    }
-
-    fn dqt_tables_for_test(data: &[u8]) -> Vec<(usize, u8, Vec<u16>)> {
-        let mut tables = Vec::new();
-        for (marker, segment) in jpeg_marker_segments_for_test(data) {
-            if marker != 0xdb {
-                continue;
-            }
-            let mut cursor = 0;
-            while cursor < segment.len() {
-                let info = segment[cursor];
-                cursor += 1;
-                let precision = info >> 4;
-                let index = (info & 0x0f) as usize;
-                let values = if precision == 0 {
-                    let values = segment[cursor..cursor + 64]
-                        .iter()
-                        .map(|&value| u16::from(value))
-                        .collect::<Vec<_>>();
-                    cursor += 64;
-                    values
-                } else {
-                    let mut values = Vec::with_capacity(64);
-                    for chunk in segment[cursor..cursor + 128].as_chunks::<2>().0.iter() {
-                        values.push(u16::from_be_bytes([chunk[0], chunk[1]]));
-                    }
-                    cursor += 128;
-                    values
-                };
-                tables.push((index, precision, values));
-            }
-        }
-        tables
-    }
-
-    struct MarkerTranscodeMetadata {
-        sof_marker: u16,
-        precision: u8,
-        width: u16,
-        height: u16,
-        components: Vec<(u8, usize, usize, u8)>,
-        scan_components: Vec<(u8, usize, usize)>,
-        spectral_start: u8,
-        spectral_end: u8,
-        successive_high: u8,
-        successive_low: u8,
-    }
-
-    fn sof_sos_metadata_for_test(data: &[u8]) -> MarkerTranscodeMetadata {
-        let mut sof = None;
-        let mut sos = None;
-        for (marker, segment) in jpeg_marker_segments_for_test(data) {
-            if marker == 0xc0 || marker == 0xc1 || marker == 0xc2 {
-                let precision = segment[0];
-                let height = u16::from_be_bytes([segment[1], segment[2]]);
-                let width = u16::from_be_bytes([segment[3], segment[4]]);
-                let component_count = segment[5] as usize;
-                let mut components = Vec::with_capacity(component_count);
-                let mut cursor = 6;
-                for _ in 0..component_count {
-                    let id = segment[cursor];
-                    let sampling = segment[cursor + 1];
-                    let quantization_table = segment[cursor + 2];
-                    components.push((
-                        id,
-                        usize::from(sampling >> 4),
-                        usize::from(sampling & 0x0f),
-                        quantization_table,
-                    ));
-                    cursor += 3;
-                }
-                sof = Some((
-                    0xff00 | u16::from(marker),
-                    precision,
-                    width,
-                    height,
-                    components,
-                ));
-            } else if marker == 0xda {
-                let component_count = segment[0] as usize;
-                let mut scan_components = Vec::with_capacity(component_count);
-                let mut cursor = 1;
-                for _ in 0..component_count {
-                    let id = segment[cursor];
-                    let tables = segment[cursor + 1];
-                    scan_components.push((
-                        id,
-                        usize::from(tables >> 4),
-                        usize::from(tables & 0x0f),
-                    ));
-                    cursor += 2;
-                }
-                let spectral_start = segment[cursor];
-                let spectral_end = segment[cursor + 1];
-                let successive = segment[cursor + 2];
-                sos = Some((
-                    scan_components,
-                    spectral_start,
-                    spectral_end,
-                    successive >> 4,
-                    successive & 0x0f,
-                ));
-                break;
-            }
-        }
-        let (sof_marker, precision, width, height, components) = sof.unwrap();
-        let (scan_components, spectral_start, spectral_end, successive_high, successive_low) =
-            sos.unwrap();
-        MarkerTranscodeMetadata {
-            sof_marker,
-            precision,
-            width,
-            height,
-            components,
-            scan_components,
-            spectral_start,
-            spectral_end,
-            successive_high,
-            successive_low,
-        }
-    }
-
-    fn jpeg_marker_segments_for_test(data: &[u8]) -> Vec<(u8, &[u8])> {
-        let mut segments = Vec::new();
-        let mut pos = 2usize;
-        while pos + 4 <= data.len() {
-            assert_eq!(data[pos], 0xff);
-            while pos < data.len() && data[pos] == 0xff {
-                pos += 1;
-            }
-            let marker = data[pos];
-            pos += 1;
-            if marker == 0xd9 {
-                break;
-            }
-            if (0xd0..=0xd7).contains(&marker) || marker == 0x01 {
-                continue;
-            }
-            let len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
-            let end = pos + len;
-            let body = &data[pos + 2..end];
-            segments.push((marker, body));
-            if marker == 0xda {
-                break;
-            }
-            pos = end;
-        }
-        segments
     }
 
     #[cfg(feature = "native-jpeg")]

@@ -6,6 +6,7 @@ Includes full **Mirax (.mrxs)** support from 3DHISTECH scanners; format reverse 
 trying to [address long-standing problems with this format](https://www.openmicroscopy.org/2016/01/06/format-support.html).
 Fix yet to be contributed upstream (more testing needed)
 
+* Unreleased: The JPEG decoder is now the normal `zune-jpeg` crate, not a modified copy; its pixels are the same as from libjpeg-turbo. Damaged JPEG tiles are errors, as in OpenSlide. Fixed: JPEG tiles cut from MIRAX slides with `DerivedLosslessJpeg` were often corrupt, also in 0.2.2; **make them again if you have used this**
 * 2027-01-02 **v0.2.2** on crates.io, with everything below
 * 2027-01-02: LZW compressed TIFF tiles and images without an end code, or that the `tiff` crate wrongly rejects, can be read; newer OpenJPEG and JPEG XR translations
 * 2027-01-02: Mirax: red and blue are no longer swapped in `read_region_argb` and `openslide_read_region`, and exported slides have all colours; chroma of JPEG images is enlarged as in libjpeg; NDPI and VMS slides have the quickhash and the other properties of OpenSlide; DICOM slides no longer have properties for each frame; gray TIFF slides can be read with these functions too
@@ -19,7 +20,7 @@ Fix yet to be contributed upstream (more testing needed)
 * 2026-07-13: Support to get raw compressed tile data out. Now tracking openslide 4.0.1
 * 2026-06-07: Audits and performance work
 * 2026-06-03: Audit on real data from https://openslide.cs.cmu.edu/download/openslide-testdata/ ; benchmarking
-* 2026-05-30: Further audits. **This crate is still experimental**
+* 2026-05-30: Further audits
 * 2026-05-28: Blind-translated a large number of non-MRXS formats. **These need real data to be tested**; please provide files if you find bugs and I will make them work!
 
 ## This is an LLM-mediated faithful translation, not the original code
@@ -36,16 +37,8 @@ Fix yet to be contributed upstream (more testing needed)
 
 ## Format support
 
-Original OpenSlide supports a broad set of vendor backends. This crate has a
-MIRAX translation, including support for MRXS slides with missing fluorescence
-channels, plus verified, blind, or partially verified translations for the other
-OpenSlide formats listed below.
-
-Real-data verification status is tracked in `docs/maturity-report.md`;
-promotion criteria for moving a backend out of experimental status are tracked in
-`MATURITY_PLAN.md` and `docs/status-policy.md`. A backend is only considered
-mature after repeatable fixture parity, benchmark/RSS baselines, CI coverage,
-and dependency caveats are recorded.
+All formats of OpenSlide are translated. Thirteen were compared with OpenSlide on real slides, see the table.
+Hamamatsu VMU/NGR and Sakura are **experimental**, as there was no slide to test with.
 
 Source for the original OpenSlide format list:
 [Virtual slide formats understood by OpenSlide](https://openslide.org/formats/).
@@ -63,23 +56,25 @@ the largest difference in any channel, out of 255, in the sampled regions and in
 
 | Format | Extensions | Slides | Regions | Associated images | Notes |
 |---|---|---:|---:|---:|---|
-| Aperio | `.svs`, `.tif` | 7 | 3 | 3 | |
-| ARGOS | `.avs` | 2 | 3 | 3 | |
-| DICOM | `.dcm` | 8 | 3 | 3 | Some properties are missing (D018) |
-| Generic tiled TIFF | `.tif` | 1 | 3 | 3 | |
-| Hamamatsu NDPI | `.ndpi` | 8 | 4 | 3 | |
-| Hamamatsu VMS | `.vms` | 3 | 3 | 1 | |
+| Aperio | `.svs`, `.tif` | 7 | 3 | 0 | |
+| ARGOS | `.avs` | 2 | 2 | 0 | |
+| DICOM | `.dcm` | 8 | 3 | 0 | Some properties are missing (D018) |
+| Generic tiled TIFF | `.tif` | 1 | 3 | none | |
+| Hamamatsu NDPI | `.ndpi` | 8 | 3 | 0 | |
+| Hamamatsu VMS | `.vms` | 3 | 3 | 0 | |
 | Hamamatsu VMU/NGR | `.vmu`, `.ngr` | 0 | | | **No real slide to test with** |
-| Huron | `.tif` | 3 | 4 | 0 | |
-| Leica | `.scn` | 2 | 3 | 3 | |
-| MIRAX / 3DHISTECH | `.mrxs` | 9 | 5 | 3 | Differs on purpose at the higher levels (D009) |
-| Philips | `.tiff` | 4 | 3 | 3 | |
+| Huron | `.tif` | 3 | 3 | 0 | |
+| Leica | `.scn` | 2 | 0 | 0 | |
+| MIRAX / 3DHISTECH | `.mrxs` | 9 | 5 | 0 | Differs on purpose at the higher levels (D009) |
+| Philips | `.tiff` | 4 | 3 | 0 | |
 | Sakura | `.svslide` | 0 | | | **No real slide to test with** |
-| Trestle | `.tif` | 3 | 5 | 3 | |
-| Ventana | `.bif`, `.tif` | 2 | 5 | 3 | Also opens `Ventana-1.bif`, which OpenSlide refuses |
-| Zeiss CZI | `.czi` | 3 | 3 | 3 | With the feature `jpegxr` also JPEG XR files, which OpenSlide refuses |
+| Trestle | `.tif` | 3 | 5 | 0 | |
+| Ventana | `.bif`, `.tif` | 2 | 5 | 0 | Also opens `Ventana-1.bif`, which OpenSlide refuses |
+| Zeiss CZI | `.czi` | 3 | 3 | 0 | With the feature `jpegxr` also JPEG XR files, which OpenSlide refuses |
 
-The remaining differences are rounding in the JPEG, JPEG 2000 and drawing code. Deliberate ones are
+Regions at whole positions are the same as in OpenSlide, except where tiles themselves lie between pixels
+(MIRAX, Trestle, Ventana, one CZI file; up to 5) and for lossy JPEG 2000 (1). The remaining differences
+are rounding in the drawing code. Deliberate ones are
 listed in [DEVIATIONS.md](DEVIATIONS.md), and faults of OpenSlide itself in
 [UPSTREAM_BUGS.md](UPSTREAM_BUGS.md). The synthetic debug backend of OpenSlide
 (`OPENSLIDE_DEBUG=synthetic`) is included too.
@@ -232,19 +227,12 @@ development files.
 Historical audit wording described this as "Rust format parsers with native helpers";
 after the no-C refactor, native helpers are default-off oracle/test paths only.
 
-The default JPEG decode paths use the vendored pure-Rust `zune-jpeg` backend,
-including region decode, TIFF `JPEGTables` assembly, and sampled file-region
-decode. MCU-aligned coefficient-domain lossless crop/transcode also uses the
-vendored pure-Rust zune-jpeg backend. The optional default-off `native-jpeg`
-feature links system `libjpeg` only for regression oracle tests. The optional
-default-off `native-cairo-oracle` feature links Cairo for compositor regression
-tests.
-
-`zune-core` and `zune-jpeg` are vendored under `vendor/` from the upstream
-0.5.x crates with the OpenSlide JPEG decode-control and coefficient-transcode
-patches applied locally. This keeps normal JPEG decode and derived compressed
-JPEG extraction pure Rust without depending on the temporary fork while the
-upstream API review is pending.
+JPEG images are decoded with the pure-Rust crate `zune-jpeg`. Cutting a tile out
+of a JPEG image without recompression (`src/decode/jpeg_crop.rs`) is also pure
+Rust; its writing half comes from `zune-jpeg`. The optional default-off
+`native-jpeg` feature links system `libjpeg` only for regression oracle tests. The
+optional default-off `native-cairo-oracle` feature links Cairo for compositor
+regression tests.
 
 ## Quick start
 

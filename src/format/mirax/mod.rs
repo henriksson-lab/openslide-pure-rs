@@ -1103,7 +1103,7 @@ impl MiraxSlide {
                 CompressedTileMode::DerivedLosslessJpeg => {
                     let path = &self.datafile_paths[image.fileno as usize];
                     let data = read_record_data(path, image.offset as i64, image.length as i64)?;
-                    CompressedBytes::Owned(decode::jpeg::lossless_crop_jpeg(
+                    CompressedBytes::Owned(decode::jpeg_crop::lossless_crop_jpeg(
                         &data,
                         mirax_f64_to_u32(entry.tile.src_x, "source x")?,
                         mirax_f64_to_u32(entry.tile.src_y, "source y")?,

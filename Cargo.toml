@@ -22,8 +22,6 @@ include = [
     "/scripts/*.py",
     "/scripts/*.sh",
     "/scripts/README.md",
-    "/vendor/zune-core/**",
-    "/vendor/zune-jpeg/**",
     "/LICENSE",
     "/README.md",
     "/UPSTREAM_BUGS.md",
@@ -34,7 +32,7 @@ include = [
 [dependencies]
 thiserror = "2"
 configparser = "3"
-zune-jpeg = { package = "openslide-zune-jpeg", version = "0.5.15", path = "vendor/zune-jpeg" }
+zune-jpeg = "0.5.19"
 png = "0.17"
 byteorder = "1"
 flate2 = "1"
