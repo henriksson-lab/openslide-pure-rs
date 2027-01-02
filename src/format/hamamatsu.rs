@@ -1564,11 +1564,21 @@ fn collect_vms_image_files(
         .checked_mul(num_rows)
         .and_then(|v| usize::try_from(v).ok())
         .ok_or_else(|| OpenSlideError::Format("Too many VMS rows or columns".into()))?;
-    let mut image_files: Vec<Option<PathBuf>> = vec![None; total];
     let section = ini
         .get_map_ref()
         .get(group)
         .ok_or_else(|| OpenSlideError::Format(format!("Missing group {group}")))?;
+    // Each image has its own key, so check before allocating for all of them
+    let num_keys = section
+        .keys()
+        .filter(|key| key.starts_with(KEY_IMAGE_FILE))
+        .count();
+    if total > num_keys {
+        return Err(OpenSlideError::Format(format!(
+            "Missing VMS image filename: {num_cols}x{num_rows} images, but {num_keys} keys"
+        )));
+    }
+    let mut image_files: Vec<Option<PathBuf>> = vec![None; total];
 
     for (key, value) in section {
         if !key.starts_with(KEY_IMAGE_FILE) {
@@ -2064,6 +2074,12 @@ fn parse_jpeg_restart_header(
     }))
 }
 
+/// Whether the JPEG data is long enough for the number of tiles that follows from
+/// the image size: all tiles but the first come after a restart marker of 2 bytes.
+fn restart_tiles_fit(tile_count: u64, header_stop: u64, file_stop: u64) -> bool {
+    tile_count.saturating_sub(1) <= file_stop.saturating_sub(header_stop) / 2
+}
+
 fn parse_jpeg_restart_info(
     path: &Path,
     header_start: u64,
@@ -2164,6 +2180,9 @@ fn parse_jpeg_restart_info(
         .ok_or_else(|| OpenSlideError::Format("VMS JPEG restart tile count overflow".into()))?;
     let tile_count_usize = usize::try_from(tile_count)
         .map_err(|_| OpenSlideError::Format("VMS JPEG restart tile count overflow".into()))?;
+    if !restart_tiles_fit(tile_count, header_stop, file_stop) {
+        return Ok(None);
+    }
 
     let mut starts = Vec::with_capacity(tile_count_usize);
     starts.push(header_stop);
@@ -2739,6 +2758,9 @@ fn read_vms_restart_sampled_rgb_region(
         let tile_count = rows
             .checked_mul(info.tiles_across)
             .ok_or_else(|| OpenSlideError::Format("VMS restart tile count overflow".into()))?;
+        if !restart_tiles_fit(tile_count, info.header_stop, info.file_stop) {
+            return Ok(None);
+        }
         let tile_count = usize::try_from(tile_count)
             .map_err(|_| OpenSlideError::Format("VMS restart tile count overflow".into()))?;
         Some(vec![None; tile_count])
@@ -3652,7 +3674,8 @@ fn read_ndpi_tile(
             )
         }
         COMPRESSION_ADOBE_DEFLATE | COMPRESSION_DEFLATE => {
-            let inflated = inflate_tiff_deflate(&data)?;
+            let inflated =
+                inflate_tiff_deflate(&data, expected_ndpi_tile_bytes(ndpi, actual_w, actual_h)?)?;
             decode_raw_channel(
                 &inflated,
                 actual_w,
@@ -4683,7 +4706,7 @@ fn read_planar_ndpi_plane(
     let decoded = match ndpi.compression {
         COMPRESSION_NONE => data,
         COMPRESSION_PACKBITS => unpack_packbits(&data, expected)?,
-        COMPRESSION_ADOBE_DEFLATE | COMPRESSION_DEFLATE => inflate_tiff_deflate(&data)?,
+        COMPRESSION_ADOBE_DEFLATE | COMPRESSION_DEFLATE => inflate_tiff_deflate(&data, expected)?,
         COMPRESSION_JPEG | COMPRESSION_OLD_JPEG => {
             let jpeg = merge_jpeg_tables(&data, ndpi.jpeg_tables.as_deref())?;
             let (rgb, width, height) = decode::decode_rgb_libjpeg(ImageFormat::Jpeg, &jpeg)?;
@@ -4863,13 +4886,17 @@ fn expected_ndpi_tile_bytes(ndpi: &NdpiLevel, width: u32, height: u32) -> Result
         .ok_or_else(|| OpenSlideError::Decode("NDPI TIFF tile byte count overflow".into()))
 }
 
-fn inflate_tiff_deflate(raw: &[u8]) -> Result<Vec<u8>> {
+/// Inflate a TIFF chunk. Reading stops one byte after `max_len`, so that a small
+/// chunk cannot expand without limit.
+fn inflate_tiff_deflate(raw: &[u8], max_len: usize) -> Result<Vec<u8>> {
+    let limit = (max_len as u64).saturating_add(1);
     let mut inflated = Vec::new();
-    match ZlibDecoder::new(raw).read_to_end(&mut inflated) {
+    match ZlibDecoder::new(raw).take(limit).read_to_end(&mut inflated) {
         Ok(_) => Ok(inflated),
         Err(zlib_err) => {
             let mut fallback = Vec::new();
             DeflateDecoder::new(raw)
+                .take(limit)
                 .read_to_end(&mut fallback)
                 .map_err(|deflate_err| {
                     OpenSlideError::Decode(format!(
@@ -4882,7 +4909,7 @@ fn inflate_tiff_deflate(raw: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn unpack_packbits(raw: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(expected_len);
+    let mut out = Vec::with_capacity(crate::util::packbits_capacity(raw.len(), expected_len));
     let mut idx = 0usize;
     while idx < raw.len() && out.len() < expected_len {
         let header = raw[idx] as i8;
@@ -7154,5 +7181,48 @@ mod tests {
             out.extend_from_slice(chunk);
         }
         out
+    }
+
+    /// OPENSLIDE-B024: the number of images is checked before allocating.
+    #[test]
+    fn vms_with_fewer_image_names_than_images_is_rejected() {
+        let ini = crate::util::_openslide_key_file_load_from_data(
+            "[Virtual Microscope Specimen]\nImageFile=a.jpg\nImageFile(1,0)=b.jpg\n".into(),
+        )
+        .unwrap();
+
+        let err = collect_vms_image_files(
+            &ini,
+            "Virtual Microscope Specimen",
+            Path::new("."),
+            i64::from(i32::MAX),
+            i64::from(i32::MAX),
+        )
+        .unwrap_err();
+
+        assert!(format!("{err}").contains("but 2 keys"), "{err}");
+    }
+
+    /// OPENSLIDE-B025: the number of tiles is checked before allocating.
+    #[test]
+    fn restart_tiles_must_fit_in_the_jpeg_data() {
+        assert!(restart_tiles_fit(1, 10, 10));
+        assert!(restart_tiles_fit(3, 10, 14));
+        assert!(!restart_tiles_fit(4, 10, 14));
+
+        // SOF with size 0, so that the size from the TIFF tags is used
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xdd, 0, 4, 0, 1];
+        jpeg.extend_from_slice(&[0xff, 0xc0, 0, 11, 8, 0, 0, 0, 0, 1, 1, 0x11, 0]);
+        jpeg.extend_from_slice(&[0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 1, 2, 0xff, 0xd9]);
+        let path =
+            std::env::temp_dir().join(format!("openslide-rs-restart-{}.jpg", std::process::id()));
+        fs::write(&path, &jpeg).unwrap();
+
+        let parse =
+            |w, h| parse_jpeg_restart_info(&path, 0, jpeg.len() as u64, Some(w), Some(h)).unwrap();
+        assert_eq!(parse(8, 8).unwrap().starts.len(), 1);
+        assert!(parse(0x7fff_fff8, 0x7fff_ffff).is_none());
+
+        fs::remove_file(&path).unwrap();
     }
 }

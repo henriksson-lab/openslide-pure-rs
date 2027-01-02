@@ -193,7 +193,8 @@ struct DicomSlide {
     palette: Option<Palette>,
     pixel_data: Option<PixelData>,
     number_of_frames: u64,
-    frame_tile_map: Option<Vec<Option<u64>>>,
+    /// Frame of each tile that has one, by row-major tile index
+    frame_tile_map: Option<HashMap<u64, u64>>,
     read_unsupported_reason: Option<String>,
     associated_image_name: Option<String>,
 }
@@ -761,7 +762,7 @@ impl DicomSlide {
         insert_frame_plane_selection_properties(
             &mut properties,
             &frame_metadata,
-            frame_tile_map.as_deref(),
+            frame_tile_map.as_ref(),
         );
         let associated_images =
             discover_same_series_associated_images(path, Some(series_uid.as_str()))?;
@@ -1197,7 +1198,7 @@ impl DicomSlide {
     fn frame_index_for_tile(&self, level: &DicomLevel, col: u64, row: u64) -> Option<u64> {
         if let Some(frame_tile_map) = &self.frame_tile_map {
             let tile_index = row.checked_mul(level.tiles_across)?.checked_add(col)?;
-            frame_tile_map.get(tile_index as usize).copied().flatten()
+            frame_tile_map.get(&tile_index).copied()
         } else {
             row.checked_mul(level.tiles_across)?.checked_add(col)
         }
@@ -2250,6 +2251,13 @@ fn assemble_concatenation_values<T>(
             .map_err(|_| OpenSlideError::Format(format!("{kind} frame count is too large")))?;
         Ok::<usize, OpenSlideError>(acc.max(end))
     })?;
+    // The start offsets are from the files. Without gaps there are as many values.
+    let num_values: usize = parts.iter().map(|part| part.values.len()).sum();
+    if total_len > num_values {
+        return Err(OpenSlideError::UnsupportedFormat(format!(
+            "{kind} {concatenation_uid} is missing {value_name}: {num_values} of {total_len} found"
+        )));
+    }
     let mut slots: Vec<Option<T>> = Vec::new();
     slots.resize_with(total_len, || None);
     for part in parts {
@@ -2339,6 +2347,7 @@ fn summarize_native_concatenation_part(
             path.display()
         )));
     }
+    crate::util::check_file_range(std::fs::metadata(path)?.len(), location.offset, len)?;
     let frame_count = len / frame_bytes;
     if !parsed.frame_metadata.is_empty() && parsed.frame_metadata.len() as u64 != frame_count {
         return Err(OpenSlideError::UnsupportedFormat(format!(
@@ -2966,19 +2975,16 @@ fn build_frame_tile_map(
     tile_height: u64,
     tiles_across: u64,
     tiles_down: u64,
-) -> Result<Option<Vec<Option<u64>>>> {
+) -> Result<Option<HashMap<u64, u64>>> {
     if frames.is_empty() {
         return Ok(None);
     }
-    let tile_count = tiles_across
+    tiles_across
         .checked_mul(tiles_down)
         .ok_or_else(|| OpenSlideError::Format("DICOM tile count overflows".into()))?;
-    let mut map = vec![
-        None;
-        usize::try_from(tile_count).map_err(|_| OpenSlideError::Format(
-            "DICOM tile count is too large".into()
-        ))?
-    ];
+    // A map, as the declared size of a sparse level has no relation to the number
+    // of frames
+    let mut map = HashMap::with_capacity(frames.len());
     let selected_optical_path_identifier = frames
         .iter()
         .find_map(|frame| frame.optical_path_identifier.clone());
@@ -3017,13 +3023,11 @@ fn build_frame_tile_map(
             .checked_mul(tiles_across)
             .and_then(|index| index.checked_add(col))
             .ok_or_else(|| OpenSlideError::Format("DICOM tile index overflows".into()))?;
-        let slot = &mut map[tile_index as usize];
-        if slot.is_some() {
+        if map.insert(tile_index, frame_index as u64).is_some() {
             return Err(OpenSlideError::UnsupportedFormat(format!(
                 "DICOM has duplicate positioned frames for selected tile ({col}, {row})"
             )));
         }
-        *slot = Some(frame_index as u64);
     }
     Ok(Some(map))
 }
@@ -3031,7 +3035,7 @@ fn build_frame_tile_map(
 fn insert_frame_plane_selection_properties(
     properties: &mut HashMap<String, String>,
     frames: &[FrameMetadata],
-    frame_tile_map: Option<&[Option<u64>]>,
+    frame_tile_map: Option<&HashMap<u64, u64>>,
 ) {
     if frames.is_empty() {
         return;
@@ -3078,10 +3082,9 @@ fn insert_frame_plane_selection_properties(
         unpositioned_selected.to_string(),
     );
     if let Some(map) = frame_tile_map {
-        let mapped = map.iter().filter(|frame| frame.is_some()).count();
         properties.insert(
             "dicom.PerFrameFunctionalGroups.MappedTileCount".into(),
-            mapped.to_string(),
+            map.len().to_string(),
         );
     }
 }
@@ -4014,6 +4017,7 @@ fn decode_rle_lossless_frame(
         .checked_mul(samples_per_pixel)
         .and_then(|samples| samples.checked_mul(bytes_per_sample))
         .ok_or_else(|| OpenSlideError::Format("DICOM RLE decoded frame is too large".into()))?;
+    check_rle_size(data.len(), decoded_len)?;
     let mut decoded = vec![0; decoded_len];
     let mut segment_data = vec![0; pixel_count];
     for segment in 0..segment_count {
@@ -4090,6 +4094,7 @@ fn decode_rle_ybr_full_422_frame(
     }
     offsets.push(data.len());
 
+    check_rle_size(data.len(), y_len)?;
     let mut y_plane = vec![0; y_len];
     let mut cb_plane = vec![0; chroma_len];
     let mut cr_plane = vec![0; chroma_len];
@@ -4196,6 +4201,16 @@ fn ensure_single_sample_lossless_jpeg_backend(
     )))
 }
 
+/// Two bytes of RLE data expand to at most 128. Checked before allocating.
+fn check_rle_size(data_len: usize, decoded_len: usize) -> Result<()> {
+    if decoded_len.div_ceil(64) > data_len {
+        return Err(OpenSlideError::Decode(format!(
+            "DICOM RLE frame of {data_len} bytes cannot decode to {decoded_len} bytes"
+        )));
+    }
+    Ok(())
+}
+
 fn decode_rle_segment(compressed: &[u8], out: &mut [u8], segment: usize) -> Result<()> {
     let mut src = 0;
     let mut dst = 0;
@@ -4271,6 +4286,9 @@ fn read_encapsulated_frame_table(
             "DICOM Basic Offset Table has undefined length".into(),
         ));
     }
+    let bot_offset = dicom_file_position(&mut file)?;
+    let file_len = crate::util::_openslide_fsize(&mut file)? as u64;
+    crate::util::check_file_range(file_len, bot_offset, u64::from(first.1))?;
     let mut bot = vec![0; first.1 as usize];
     crate::util::_openslide_fread_exact(&mut file, &mut bot)?;
     let frame_offsets = parse_basic_offset_table(&bot)?;
@@ -9543,5 +9561,44 @@ mod tests {
         };
         dicom_toolkit_jpeg2000::encode_htj2k(pixels, width, height, components, 8, false, &options)
             .unwrap()
+    }
+
+    /// OPENSLIDE-B029: the declared size of a sparse level is not allocated.
+    #[test]
+    fn frame_tile_map_of_sparse_level_has_the_size_of_its_frames() {
+        let frame = FrameMetadata {
+            position: Some(FramePosition {
+                column: 2 * 7 + 1,
+                row: 2 * 5 + 1,
+            }),
+            optical_path_identifier: None,
+            z_offset: None,
+        };
+        let across = 1 << 31;
+
+        let map = build_frame_tile_map(&[frame], 2, 2, across, 1 << 31)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(map, HashMap::from([(5 * across + 7, 0)]));
+    }
+
+    #[test]
+    fn concatenation_offset_does_not_set_the_size_of_the_assembly() {
+        let parts = vec![ConcatenationValuePart {
+            start: u64::from(u32::MAX) << 20,
+            label: "part 1".into(),
+            values: vec![1u8],
+        }];
+
+        let err = assemble_concatenation_values("1.2", "test", "frame", parts).unwrap_err();
+
+        assert!(format!("{err}").contains("missing frame"), "{err}");
+    }
+
+    #[test]
+    fn rle_frame_size_is_checked_against_the_data() {
+        assert!(check_rle_size(2, 128).is_ok());
+        assert!(check_rle_size(2, 129).is_err());
     }
 }

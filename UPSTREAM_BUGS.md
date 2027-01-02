@@ -121,13 +121,13 @@ Ventana slide.
 - Evidence: reproduced
 - Location: openslide-vendor-ventana.c:734-739, set_region_props
 - Upstream: found in 7bebe7ee2b51; latest checked: e1721b448149 (2027-01-02); reported: unknown
-- Port: reproduced
+- Port: fixed
 
 `openslide.region[i].x` and `.y` are computed as tile advance times `start_col`/`start_row`, the position in the grid of stored tiles. The tiles are drawn at `area->x`/`area->y`, taken from the slide metadata (create_bif_grid, lines 709-712). The properties were right when they were added (f6297378) and became stale when 0b08502a changed the placement of the areas.
 
 Reproduced with the public test slide OS-2.bif: `slidetool prop list` gives region[1].x = 27333 and width 86669, but the level is 114943 wide, which is 28274 + 86669, and the metadata also gives 28274 (`Pos-X`). x is 941 pixels too small. region[0].y is 34994, while the metadata gives about 31293. OS-1.bif, with one area, is not affected. A program that reads a region by its properties gets a shifted area.
 
-Suggested fix: report `area->x` and `area->y`. The port has the same computation (`add_region_properties` in `src/format/ventana.rs`).
+Suggested fix: report `area->x` and `area->y`. The port does this (`add_region_properties` in `src/format/ventana.rs`), so these two properties differ from those of OpenSlide on slides where the areas are not on the tile grid.
 
 ### OPENSLIDE-B004: Length of an NDPI JPEG segment is truncated to int
 - Type: integer (CWE-190)
@@ -269,11 +269,11 @@ Suggested fix: `(int64_t) w * (BMP_DEPTH / 8)`.
 - Evidence: read
 - Location: openslide-vendor-mirax.c:629-635, get_tile_position; table sized at 1033-1034 and 1131
 - Upstream: found in 7bebe7ee2b51; latest checked: e1721b448149 (2027-01-02); reported: unknown
-- Port: partial
+- Port: fixed
 
 The table has `(images_x / divisions) * (images_y / divisions)` entries, rounded down. If the number of images is not a multiple of `CameraImageDivisionsPerSide`, the last columns and rows give an index for the next row or after the end. The int product can also overflow.
 
-Suggested fix: reject such files, or round up and check the index. The port does not read outside of the table, but panics at `slide_positions[...]` in `src/format/mirax/mod.rs` instead of returning an error, and computes the number of positions without an overflow check.
+Suggested fix: reject such files, or round up and check the index. The port returns an error if an image is outside of the table (`SlidePositions` in `src/format/mirax/mod.rs`), and checks the number of positions for overflow. If the slide has no table and the positions are calculated, they include the last columns and rows.
 
 ### OPENSLIDE-B013: Ventana areas are not checked against the TIFF tile grid
 - Type: validation (CWE-125)
@@ -445,11 +445,11 @@ Suggested fix: at least 1, or reject such levels.
 - Evidence: read
 - Location: openslide-decode-tiff.c:342; openslide-util.c:162, _openslide_inflate_buffer; openslide-vendor-mirax.c:915, 1494, 1511; openslide-vendor-hamamatsu.c:679, 1576; openslide-vendor-ventana.c:180; openslide-vendor-sakura.c:297-299, 342
 - Upstream: found in 7bebe7ee2b51; latest checked: e1721b448149 (2027-01-02); reported: unknown
-- Port: partial
+- Port: fixed
 
 Tile byte counts, record sizes, decompressed sizes, numbers of files and tile sizes go to `g_malloc` and `g_new`, which end the process if the allocation fails. Some are int products that overflow to a negative number first. A damaged slide therefore ends the calling program instead of giving an error. Other places in OpenSlide already use `g_try_malloc` for this.
 
-Suggested fix: `g_try_malloc` and limits from the size of the file. The port checks most of these, but still reserves memory from unchecked numbers, e.g. `Vec::with_capacity(level_count as usize)` in `src/format/mirax/slidedat.rs`, also with a negative number, and `payload_len` in `src/format/sakura.rs`. Rust then panics or aborts.
+Suggested fix: `g_try_malloc` and limits from the size of the file. The port compares byte counts with the size of the file, decompressed sizes with the best possible ratio of the compression, and counts with the number of keys, before it allocates (e.g. `check_file_range` and `check_decoded_size` in `src/util.rs`, `check_level_count` in `src/format/mirax/slidedat.rs`). Tiles may have up to 2^32 / 3 pixels, which is more than cairo can draw in OpenSlide.
 
 ### OPENSLIDE-B024: Memory for all VMS image names is allocated before they are checked
 - Type: resource (CWE-789)
@@ -461,11 +461,11 @@ Suggested fix: `g_try_malloc` and limits from the size of the file. The port che
 - Evidence: read
 - Location: openslide-vendor-hamamatsu.c:1768-1776, hamamatsu_vms_vmu_open
 - Upstream: found in 7bebe7ee2b51; latest checked: e1721b448149 (2027-01-02); reported: unknown
-- Port: reproduced
+- Port: fixed
 
 Columns times rows from the key file is only limited to 2^31 - 1, and as many pointers, up to 16 GiB, are allocated and cleared before looking for the names.
 
-Suggested fix: count the keys in the file first. The port allocates in the same way (`collect_vms_image_files` in `src/format/hamamatsu.rs`) and lacks the limit.
+Suggested fix: count the keys in the file first. The port does this (`collect_vms_image_files` in `src/format/hamamatsu.rs`).
 
 ### OPENSLIDE-B025: Number of NDPI tiles is not limited
 - Type: resource (CWE-789)
@@ -477,11 +477,11 @@ Suggested fix: count the keys in the file first. The port allocates in the same 
 - Evidence: read
 - Location: openslide-vendor-hamamatsu.c:2266-2278, hamamatsu_ndpi_open
 - Upstream: found in 7bebe7ee2b51; latest checked: e1721b448149 (2027-01-02); reported: unknown
-- Port: reproduced
+- Port: fixed
 
 The restart offsets are allocated and filled for as many tiles as follow from the TIFF width and height, up to 2^31 - 1, or more with an int32 overflow of the product. Nothing relates the number to the size of the file, although each tile needs at least a restart marker.
 
-Suggested fix: compare it with the byte count. The port reserves by the same number (`parse_jpeg_restart_info` in `src/format/hamamatsu.rs`).
+Suggested fix: compare it with the byte count. The port does this (`restart_tiles_fit` in `src/format/hamamatsu.rs`), and then treats the JPEG as one without usable restart markers.
 
 ### OPENSLIDE-B026: One displaced tile makes every read search the whole grid
 - Type: resource (CWE-400)
@@ -493,11 +493,11 @@ Suggested fix: compare it with the byte count. The port reserves by the same num
 - Evidence: read
 - Location: openslide-grid.c:634-656, _openslide_grid_tilemap_add_tile; used in 579-589
 - Upstream: found in 7bebe7ee2b51; latest checked: e1721b448149 (2027-01-02); reported: unknown
-- Port: partial
+- Port: fixed
 
 The range of tiles that is searched for a region is extended by the largest offset of any tile. Offsets come from the file (MIRAX positions, Ventana areas). One far tile adds up to 2^31 columns or rows to every read, each with a hash table lookup, however small the region is. The comment at openslide-vendor-mirax.c:646 shows that this is known for positions at (0, 0), which are filtered there.
 
-Suggested fix: limit the offsets, or use a spatial index. In the port, Ventana is not affected, but MIRAX still searches by the largest offset (`tiles_in_region` in `src/grid.rs`).
+Suggested fix: limit the offsets, or use a spatial index. The port goes through the list of tiles instead if the range has more positions than there are tiles (`tiles_in_region` in `src/grid.rs`), so a read never takes more steps than the number of tiles.
 
 ### OPENSLIDE-B027: MIRAX positions are searched beyond the slide
 - Type: resource (CWE-400)
@@ -509,11 +509,11 @@ Suggested fix: limit the offsets, or use a spatial index. In the port, Ventana i
 - Evidence: read
 - Location: openslide-vendor-mirax.c:662-669, get_tile_position
 - Upstream: found in 7bebe7ee2b51; latest checked: e1721b448149 (2027-01-02); reported: unknown
-- Port: reproduced
+- Port: fixed
 
 For each tile at higher zoom levels, `positions_per_tile`^2 positions are looked up. The number follows from the sum of the concatenation exponents in `Slidedat.ini`, and is not limited to the positions of the slide. The loop is only this long in slides without a position table and overlaps.
 
-Suggested fix: stop at the last column and row. The port has the same loop (`src/format/mirax/mod.rs`).
+Suggested fix: stop at the last column and row. The port instead calculates from the active positions which images have one, once for each level (`images_with_active_positions` in `src/format/mirax/mod.rs`).
 
 ### OPENSLIDE-B028: Number of CZI scenes is not limited
 - Type: resource (CWE-789)
@@ -525,11 +525,11 @@ Suggested fix: stop at the last column and row. The port has the same loop (`src
 - Evidence: read
 - Location: openslide-vendor-zeiss.c:1061-1076, read_scenes_set_prop
 - Upstream: found in 7bebe7ee2b51; latest checked: e1721b448149 (2027-01-02); reported: unknown
-- Port: reproduced
+- Port: fixed
 
 Five arrays are allocated for `SizeS` scenes and four are filled, up to 80 GB, before the subblocks are looked at. A scene without subblocks is an error, so the number can never be more than that of subblocks. The int64 value is also cut to int32 at line 1019.
 
-Suggested fix: reject SizeS above the number of subblocks. The port also allocates first (`summarize_scenes` in `src/format/zeiss.rs`).
+Suggested fix: reject SizeS above the number of subblocks. The port checks that each scene has a subblock before it allocates (`summarize_scenes` in `src/format/zeiss.rs`).
 
 ### OPENSLIDE-B029: Work for a sparse DICOM level depends on its declared size only
 - Type: resource (CWE-400)
@@ -541,11 +541,11 @@ Suggested fix: reject SizeS above the number of subblocks. The port also allocat
 - Evidence: read
 - Location: openslide-vendor-dicom.c:1152-1187, finalize_level
 - Upstream: found in 7bebe7ee2b51; latest checked: e1721b448149 (2027-01-02); reported: unknown
-- Port: reproduced
+- Port: fixed
 
 Opening a sparse or concatenated level asks libdicom for each position in the tile matrix whether it has a frame. The size of the matrix is the declared TotalPixelMatrix size divided by the frame size, and does not have to relate to the number of frames. A small file can declare billions of tiles; the bitmap of missing tiles (openslide-grid.c:467) and, for concatenations, `tile_files` are allocated by the same number.
 
-Suggested fix: go through the frames instead of the positions, and limit the matrix. The port goes through the frames, but allocates a table of all positions (`build_frame_tile_map` in `src/format/dicom.rs`).
+Suggested fix: go through the frames instead of the positions, and limit the matrix. The port goes through the frames and only stores the positions that have one (`build_frame_tile_map` in `src/format/dicom.rs`). The assembly of a concatenation is limited by the number of frames found.
 
 ### OPENSLIDE-B030: Tile advance of a Ventana slide becomes NaN without weighted joins
 - Type: numeric (CWE-369)

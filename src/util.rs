@@ -243,8 +243,10 @@ pub fn _openslide_key_file_load_from_data(
 }
 
 pub fn _openslide_inflate_buffer(src: &[u8], dst_len: usize) -> Result<Vec<u8>> {
-    let mut decoder = flate2::read::ZlibDecoder::new(src);
-    let mut dst = Vec::with_capacity(dst_len);
+    // Deflate expands at most 1032 times. Reading stops one byte after `dst_len`.
+    let limit = (dst_len as u64).saturating_add(1);
+    let mut decoder = flate2::read::ZlibDecoder::new(src).take(limit);
+    let mut dst = Vec::with_capacity(dst_len.min(src.len().saturating_mul(1032)));
     decoder
         .read_to_end(&mut dst)
         .map_err(|err| OpenSlideError::Decode(format!("Decompression failure: {err}")))?;
@@ -260,6 +262,7 @@ pub fn _openslide_inflate_buffer(src: &[u8], dst_len: usize) -> Result<Vec<u8>> 
 pub fn _openslide_zstd_decompress_buffer(src: &[u8], dst_len: usize) -> Result<Vec<u8>> {
     use zstd_pure_rs::prelude::{ZSTD_decompress, ZSTD_getErrorName, ZSTD_isError};
 
+    check_zstd_size(src.len(), dst_len)?;
     let mut dst = vec![0u8; dst_len];
     let rc = ZSTD_decompress(&mut dst, src);
     if ZSTD_isError(rc) {
@@ -274,6 +277,37 @@ pub fn _openslide_zstd_decompress_buffer(src: &[u8], dst_len: usize) -> Result<V
         )));
     }
     Ok(dst)
+}
+
+/// A zstd block has at least 4 bytes and decodes to at most 128 KiB, so a larger
+/// size from a file is wrong. Checked before memory is allocated for it.
+pub(crate) fn check_zstd_size(src_len: usize, dst_len: usize) -> Result<()> {
+    const MAX_RATIO: usize = 128 * 1024 / 4;
+    if dst_len.div_ceil(MAX_RATIO) > src_len {
+        return Err(OpenSlideError::Decode(format!(
+            "zstd data of {src_len} bytes cannot decompress to {dst_len} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Memory to reserve for PackBits data: two bytes expand to at most 128.
+pub(crate) fn packbits_capacity(src_len: usize, expected_len: usize) -> usize {
+    expected_len.min(src_len.saturating_mul(64))
+}
+
+/// Reject TIFF tiles and associated images whose decoded RGB pixels have more than `u32::MAX` bytes.
+///
+/// A missing tile is allocated from its declared size alone. The limit is above
+/// 32767x32767, the largest cairo surface, and thus the largest tile that
+/// OpenSlide can draw.
+pub(crate) fn check_decoded_size(width: u32, height: u32) -> Result<()> {
+    if u64::from(width) * u64::from(height) > u64::from(u32::MAX / 3) {
+        return Err(OpenSlideError::Format(format!(
+            "TIFF image or tile of {width}x{height} pixels is too large"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn read_file_range(path: &Path, offset: u64, len: u64) -> Result<Vec<u8>> {
@@ -293,9 +327,27 @@ pub(crate) fn read_file_range_from_open_file(
     let len = usize::try_from(len).map_err(|_| {
         OpenSlideError::Format(format!("File range length does not fit memory: len={len}"))
     })?;
+    // The length is from the file, so check it before allocating
+    check_file_range(file_len, offset, len as u64)?;
     let mut data = vec![0u8; len];
     read_file_range_into_from_open_file(file, file_len, offset, &mut data)?;
     Ok(data)
+}
+
+pub(crate) fn check_file_range(file_len: u64, offset: u64, len: u64) -> Result<()> {
+    let end = offset.checked_add(len).ok_or_else(|| {
+        OpenSlideError::Format(format!(
+            "File range overflows: offset={}, len={}",
+            offset, len
+        ))
+    })?;
+    if end > file_len {
+        return Err(OpenSlideError::Format(format!(
+            "File range extends outside file: offset={}, len={}, file_len={}",
+            offset, len, file_len
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn read_file_range_into_from_open_file(
@@ -310,18 +362,7 @@ pub(crate) fn read_file_range_into_from_open_file(
             data.len()
         ))
     })?;
-    let end = offset.checked_add(len).ok_or_else(|| {
-        OpenSlideError::Format(format!(
-            "File range overflows: offset={}, len={}",
-            offset, len
-        ))
-    })?;
-    if end > file_len {
-        return Err(OpenSlideError::Format(format!(
-            "File range extends outside file: offset={}, len={}, file_len={}",
-            offset, len, file_len
-        )));
-    }
+    check_file_range(file_len, offset, len)?;
     #[cfg(unix)]
     {
         file.file.read_exact_at(data, offset).map_err(|err| {
@@ -1333,5 +1374,44 @@ mod tests {
         ];
         _openslide_clip_tile(&mut tile, 3, 2, 3, -1).unwrap();
         assert_eq!(tile, vec![0; 6]);
+    }
+
+    /// OPENSLIDE-B023: sizes from a file are checked before allocating.
+    #[test]
+    fn sizes_from_files_are_checked_before_allocating() {
+        const HUGE: usize = usize::MAX / 4;
+
+        let path = std::env::temp_dir().join(format!("openslide-rs-sizes-{}", std::process::id()));
+        std::fs::write(&path, b"abcdef").unwrap();
+        assert!(read_file_range(&path, 0, HUGE as u64).is_err());
+        assert!(read_file_range(&path, u64::MAX, 2).is_err());
+        assert_eq!(read_file_range(&path, 4, 2).unwrap(), b"ef");
+        std::fs::remove_file(path).unwrap();
+
+        // zlib stream of "abcdef"
+        let deflated = [
+            0x78, 0x9c, 0x4b, 0x4c, 0x4a, 0x4e, 0x49, 0x4d, 0x03, 0x00, 0x08, 0x1e, 0x02, 0x56,
+        ];
+        assert_eq!(_openslide_inflate_buffer(&deflated, 6).unwrap(), b"abcdef");
+        assert!(_openslide_inflate_buffer(&deflated, 5).is_err());
+        assert!(_openslide_inflate_buffer(&deflated, HUGE).is_err());
+        assert!(_openslide_zstd_decompress_buffer(&[0x28, 0xb5, 0x2f, 0xfd], HUGE).is_err());
+
+        assert_eq!(packbits_capacity(2, 128), 128);
+        assert_eq!(packbits_capacity(2, HUGE), 128);
+
+        assert!(check_decoded_size(32767, 32767).is_ok());
+        assert!(check_decoded_size(u32::MAX, u32::MAX).is_err());
+    }
+
+    #[test]
+    fn zstd_size_check_allows_the_best_compression() {
+        use zstd_pure_rs::prelude::{ZSTD_compress, ZSTD_compressBound, ZSTD_isError};
+
+        let data = vec![0u8; 16 << 20];
+        let mut compressed = vec![0u8; ZSTD_compressBound(data.len())];
+        let written = ZSTD_compress(&mut compressed, &data, 19);
+        assert!(!ZSTD_isError(written));
+        assert!(check_zstd_size(written, data.len()).is_ok());
     }
 }

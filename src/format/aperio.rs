@@ -1171,7 +1171,16 @@ impl AperioSlide {
                 )
             }
             COMPRESSION_ADOBE_DEFLATE | COMPRESSION_DEFLATE => {
-                let decoded = inflate_tiff_deflate(&data)?;
+                let decoded = inflate_tiff_deflate(
+                    &data,
+                    expected_sample_bytes(
+                        level.tile_w,
+                        level.tile_h,
+                        level.samples_per_pixel,
+                        &level.bits_per_sample,
+                        level.planar_config,
+                    )?,
+                )?;
                 decode_raw_channel_with_photometric(
                     &decoded,
                     level.tile_w,
@@ -1423,7 +1432,7 @@ fn read_aperio_planar_tile(
             }
             COMPRESSION_ADOBE_DEFLATE | COMPRESSION_DEFLATE => {
                 let raw = read_aperio_tile_payload(file, level, plane_tile)?;
-                inflate_tiff_deflate(&raw)?
+                inflate_tiff_deflate(&raw, expected_plane_bytes)?
             }
             other => {
                 return Err(OpenSlideError::UnsupportedFormat(format!(
@@ -1593,6 +1602,7 @@ fn read_level(dir: &TiffDirectory, endian: Endian) -> Result<AperioLevel> {
             dir.index
         )));
     }
+    crate::util::check_decoded_size(tile_w, tile_h)?;
 
     let tile_offsets = required_values(dir, endian, TIFFTAG_TILE_OFFSETS)?;
     let tile_byte_counts = required_values(dir, endian, TIFFTAG_TILE_BYTE_COUNTS)?;
@@ -1929,6 +1939,7 @@ fn read_directory_rgba(
         ));
     }
 
+    crate::util::check_decoded_size(width, height)?;
     let mut output = RgbaImage::new(width, height);
     for (i, (&offset, &byte_count)) in strip_offsets.iter().zip(&strip_byte_counts).enumerate() {
         if byte_count == 0 {
@@ -2016,10 +2027,13 @@ fn read_directory_rgba(
                     .collect();
                 let strip_y = i as u32 * rows_per_strip;
                 let strip_h = rows_per_strip.min(height.saturating_sub(strip_y));
-                let decoded = inflate_tiff_deflate(&data)?;
                 let planar_config = dir
                     .value_u64(TIFFTAG_PLANAR_CONFIGURATION, endian)
                     .unwrap_or(1) as u16;
+                let decoded = inflate_tiff_deflate(
+                    &data,
+                    expected_sample_bytes(width, strip_h, samples, &bits, planar_config)?,
+                )?;
                 let photometric = dir
                     .value_u64(TIFFTAG_PHOTOMETRIC, endian)
                     .unwrap_or(PHOTOMETRIC_RGB as u64) as u16;
@@ -2077,6 +2091,7 @@ fn read_tiled_directory_rgba(
     endian: Endian,
 ) -> Result<RgbaImage> {
     let level = read_level(dir, endian)?;
+    crate::util::check_decoded_size(level.width as u32, level.height as u32)?;
     let mut output = RgbaImage::new(level.width as u32, level.height as u32);
     for row in 0..level.tiles_down {
         for col in 0..level.tiles_across {
@@ -2143,7 +2158,16 @@ fn read_tiled_directory_rgba(
                     )?
                 }
                 COMPRESSION_ADOBE_DEFLATE | COMPRESSION_DEFLATE => {
-                    let decoded = inflate_tiff_deflate(&data)?;
+                    let decoded = inflate_tiff_deflate(
+                        &data,
+                        expected_sample_bytes(
+                            level.tile_w,
+                            level.tile_h,
+                            level.samples_per_pixel,
+                            &level.bits_per_sample,
+                            level.planar_config,
+                        )?,
+                    )?;
                     decode_raw_rgba_with_photometric(
                         &decoded,
                         level.tile_w,
@@ -2973,7 +2997,7 @@ fn checked_raw_sample_read(
 }
 
 fn unpack_packbits(raw: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(expected_len);
+    let mut out = Vec::with_capacity(crate::util::packbits_capacity(raw.len(), expected_len));
     let mut idx = 0usize;
     while idx < raw.len() && out.len() < expected_len {
         let header = raw[idx] as i8;
@@ -3014,13 +3038,17 @@ fn unpack_packbits(raw: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn inflate_tiff_deflate(raw: &[u8]) -> Result<Vec<u8>> {
+/// Inflate a TIFF chunk. Reading stops one byte after `max_len`, so that a small
+/// chunk cannot expand without limit.
+fn inflate_tiff_deflate(raw: &[u8], max_len: usize) -> Result<Vec<u8>> {
+    let limit = (max_len as u64).saturating_add(1);
     let mut inflated = Vec::new();
-    match ZlibDecoder::new(raw).read_to_end(&mut inflated) {
+    match ZlibDecoder::new(raw).take(limit).read_to_end(&mut inflated) {
         Ok(_) => Ok(inflated),
         Err(zlib_err) => {
             let mut fallback = Vec::new();
             DeflateDecoder::new(raw)
+                .take(limit)
                 .read_to_end(&mut fallback)
                 .map_err(|deflate_err| {
                     OpenSlideError::Decode(format!(
@@ -3613,6 +3641,8 @@ fn read_span(
 ) -> Result<Vec<u8>> {
     let len = usize::try_from(byte_count)
         .map_err(|_| OpenSlideError::Format("TIFF data span too large".into()))?;
+    let file_len = crate::util::_openslide_fsize(file)? as u64;
+    crate::util::check_file_range(file_len, offset, byte_count)?;
     let mut data = vec![0; len];
     crate::util::_openslide_fseek(
         file,

@@ -375,6 +375,12 @@ impl SlideDat {
                 "images_x, images_y, and image_divisions must be positive".into(),
             ));
         }
+        // Index.dat gives the place of an image as y * images_x + x in 32 bits
+        if images_x.checked_mul(images_y).is_none() {
+            return Err(OpenSlideError::Format(format!(
+                "Too many images: {images_x}x{images_y}"
+            )));
+        }
 
         // [HIERARCHICAL]
         let hier_count = get_int(&ini, "HIERARCHICAL", "HIER_COUNT")?;
@@ -416,7 +422,20 @@ impl SlideDat {
             ));
         }
 
-        let mut zoom_level_section_names = Vec::with_capacity(zoom_level_count as usize);
+        // The counts are not used to reserve memory, as a missing key ends the
+        // loops. Where keys can be missing, a level has at least one key, so there
+        // cannot be more levels than keys.
+        let num_keys = ini.get_map_ref().get("HIERARCHICAL").map_or(0, |s| s.len());
+        let check_level_count = |key: &str, count: i32| {
+            if count < 0 || count as usize > num_keys {
+                return Err(OpenSlideError::Format(format!(
+                    "Invalid {key} ({count}), [HIERARCHICAL] has {num_keys} keys"
+                )));
+            }
+            Ok(())
+        };
+
+        let mut zoom_level_section_names = Vec::new();
         for i in 0..zoom_level_count {
             let key = format!("HIER_{}_VAL_{}_SECTION", slide_zoom_level_value, i);
             let section_name = get_value(&ini, "HIERARCHICAL", &key)?;
@@ -424,13 +443,15 @@ impl SlideDat {
         }
 
         // Parse all hierarchical layers
-        let mut layers = Vec::with_capacity(hier_count as usize);
+        let mut layers = Vec::new();
         for i in 0..hier_count {
             let name = get_value(&ini, "HIERARCHICAL", &format!("HIER_{}_NAME", i))?;
             let section = ini.get("HIERARCHICAL", &format!("HIER_{}_SECTION", i));
-            let level_count = get_int(&ini, "HIERARCHICAL", &format!("HIER_{}_COUNT", i))?;
+            let count_key = format!("HIER_{}_COUNT", i);
+            let level_count = get_int(&ini, "HIERARCHICAL", &count_key)?;
+            check_level_count(&count_key, level_count)?;
 
-            let mut levels = Vec::with_capacity(level_count as usize);
+            let mut levels = Vec::new();
             for j in 0..level_count {
                 let level_name_key = format!("HIER_{}_VAL_{}", i, j);
                 let level_name = ini.get("HIERARCHICAL", &level_name_key).unwrap_or_default();
@@ -457,13 +478,15 @@ impl SlideDat {
         }
 
         // Parse all non-hierarchical layers
-        let mut nonhier_layers = Vec::with_capacity(nonhier_count as usize);
+        let mut nonhier_layers = Vec::new();
         for i in 0..nonhier_count {
             let name = get_value(&ini, "HIERARCHICAL", &format!("NONHIER_{}_NAME", i))?;
             let section = ini.get("HIERARCHICAL", &format!("NONHIER_{}_SECTION", i));
-            let level_count = get_int(&ini, "HIERARCHICAL", &format!("NONHIER_{}_COUNT", i))?;
+            let count_key = format!("NONHIER_{}_COUNT", i);
+            let level_count = get_int(&ini, "HIERARCHICAL", &count_key)?;
+            check_level_count(&count_key, level_count)?;
 
-            let mut levels = Vec::with_capacity(level_count as usize);
+            let mut levels = Vec::new();
             for j in 0..level_count {
                 let level_name_key = format!("NONHIER_{}_VAL_{}", i, j);
                 let level_name = ini.get("HIERARCHICAL", &level_name_key).unwrap_or_default();
@@ -529,7 +552,7 @@ impl SlideDat {
             return Err(OpenSlideError::Format("FILE_COUNT must be positive".into()));
         }
 
-        let mut datafile_paths = Vec::with_capacity(datafile_count as usize);
+        let mut datafile_paths = Vec::new();
         for i in 0..datafile_count {
             let key = format!("FILE_{}", i);
             let name = get_value(&ini, "DATAFILE", &key)?;
@@ -537,7 +560,7 @@ impl SlideDat {
         }
 
         // Zoom level sections
-        let mut zoom_levels = Vec::with_capacity(zoom_level_count as usize);
+        let mut zoom_levels = Vec::with_capacity(zoom_level_section_names.len());
         for (i, section_name) in zoom_level_section_names.iter().enumerate() {
             let section = section_name.as_str();
 
@@ -1172,5 +1195,39 @@ IMAGE_FORMAT=JPEG
         assert!(parse_objective_magnification("40X").is_err());
         assert!(parse_objective_magnification("2147483648").is_err());
         assert!(parse_objective_magnification("unknown").is_err());
+    }
+
+    /// OPENSLIDE-B023: counts are not used to allocate before they are checked.
+    #[test]
+    fn rejects_counts_that_do_not_match_the_keys() {
+        let dir = std::env::temp_dir().join(format!("openslide-rs-counts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_test_slidedat(&dir);
+        let path = dir.join("Slidedat.ini");
+        let valid = std::fs::read_to_string(&path).unwrap();
+        let parse_with = |from: &str, to: &str| {
+            assert!(valid.contains(from));
+            std::fs::write(&path, valid.replace(from, to)).unwrap();
+            SlideDat::parse(&dir).map(|_| ()).map_err(|e| e.to_string())
+        };
+
+        let layer = "HIER_COUNT=2\nHIER_1_NAME=Other\nHIER_1_COUNT=";
+        let nonhier = "NONHIER_COUNT=1\nNONHIER_0_NAME=Other\nNONHIER_0_COUNT=";
+        for (from, to) in [
+            ("FILE_COUNT=1", "FILE_COUNT=2147483647".to_string()),
+            ("\nHIER_COUNT=1", "\nHIER_COUNT=2147483647".to_string()),
+            ("HIER_0_COUNT=2", "HIER_0_COUNT=2147483647".to_string()),
+            ("\nHIER_COUNT=1", format!("\n{layer}2147483647")),
+            ("\nHIER_COUNT=1", format!("\n{layer}-1")),
+            ("NONHIER_COUNT=0", "NONHIER_COUNT=2147483647".to_string()),
+            ("NONHIER_COUNT=0", format!("{nonhier}2147483647")),
+            ("NONHIER_COUNT=0", format!("{nonhier}-1")),
+            ("IMAGENUMBER_X=20", "IMAGENUMBER_X=2147483647".to_string()),
+        ] {
+            assert!(parse_with(from, &to).is_err(), "{to}");
+        }
+        parse_with("\nHIER_COUNT=1", &format!("\n{layer}3")).unwrap();
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

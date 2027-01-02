@@ -586,6 +586,7 @@ impl TrestleLevel {
                 dir_index
             )));
         }
+        crate::util::check_decoded_size(tile_width, tile_height)?;
         if overlap_x < 0 || overlap_y < 0 {
             return Err(OpenSlideError::Format(format!(
                 "Invalid negative Trestle overlap in directory {}",
@@ -1263,7 +1264,7 @@ impl TrestleSlide {
                         offset,
                         byte_count,
                     )?;
-                    let inflated = inflate_tiff_deflate(&raw)?;
+                    let inflated = inflate_tiff_deflate(&raw, expected_tile_bytes(level)?)?;
                     decode_uncompressed_tile(level, &inflated)?
                 }
                 other => {
@@ -2267,13 +2268,17 @@ fn hash_tiff_level(hash: &mut OpenslideHash, tiff: &TiffFile, dir: usize) -> Res
     Ok(())
 }
 
-fn inflate_tiff_deflate(raw: &[u8]) -> Result<Vec<u8>> {
+/// Inflate a TIFF chunk. Reading stops one byte after `max_len`, so that a small
+/// chunk cannot expand without limit.
+fn inflate_tiff_deflate(raw: &[u8], max_len: usize) -> Result<Vec<u8>> {
+    let limit = (max_len as u64).saturating_add(1);
     let mut inflated = Vec::new();
-    match ZlibDecoder::new(raw).read_to_end(&mut inflated) {
+    match ZlibDecoder::new(raw).take(limit).read_to_end(&mut inflated) {
         Ok(_) => Ok(inflated),
         Err(zlib_err) => {
             let mut fallback = Vec::new();
             DeflateDecoder::new(raw)
+                .take(limit)
                 .read_to_end(&mut fallback)
                 .map_err(|deflate_err| {
                     OpenSlideError::Decode(format!(
@@ -2585,7 +2590,9 @@ fn decode_separate_tile(
                 }
                 COMPRESSION_NONE => raw,
                 COMPRESSION_PACKBITS => unpack_packbits(&raw, expected_plane_bytes)?,
-                COMPRESSION_ADOBE_DEFLATE | COMPRESSION_DEFLATE => inflate_tiff_deflate(&raw)?,
+                COMPRESSION_ADOBE_DEFLATE | COMPRESSION_DEFLATE => {
+                    inflate_tiff_deflate(&raw, expected_plane_bytes)?
+                }
                 other => {
                     return Err(OpenSlideError::UnsupportedFormat(format!(
                         "Unsupported planar separate Trestle TIFF compression {}",
@@ -2856,7 +2863,7 @@ fn expected_tile_bytes(level: &TrestleLevel) -> Result<usize> {
 }
 
 fn unpack_packbits(raw: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(expected_len);
+    let mut out = Vec::with_capacity(crate::util::packbits_capacity(raw.len(), expected_len));
     let mut idx = 0usize;
     while idx < raw.len() && out.len() < expected_len {
         let header = raw[idx] as i8;

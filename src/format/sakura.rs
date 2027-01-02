@@ -663,7 +663,10 @@ impl SqliteDatabase {
     }
 
     fn parse_leaf_table_cell(&self, page: &[u8], offset: usize) -> Result<SqliteRow> {
-        let (payload_len, n1) = read_varint(&page[offset..])?;
+        let cell = page
+            .get(offset..)
+            .ok_or_else(|| OpenSlideError::Format("SQLite cell exceeds page".into()))?;
+        let (payload_len, n1) = read_varint(cell)?;
         let (rowid, n2) = read_varint(&page[offset + n1..])?;
         let start = offset + n1 + n2;
         let payload = self.read_cell_payload(page, start, payload_len as usize)?;
@@ -688,11 +691,18 @@ impl SqliteDatabase {
             ));
         }
 
+        if local_len == payload_len {
+            return Ok(page[start..local_end].to_vec());
+        }
+        // The rest is on overflow pages, each in the file once
+        let file_len = std::fs::metadata(&self.path)?.len();
+        if payload_len as u64 > file_len {
+            return Err(OpenSlideError::Format(format!(
+                "SQLite payload of {payload_len} bytes is larger than the file"
+            )));
+        }
         let mut payload = Vec::with_capacity(payload_len);
         payload.extend_from_slice(&page[start..local_end]);
-        if payload.len() == payload_len {
-            return Ok(payload);
-        }
 
         if local_end + 4 > page.len() {
             return Err(OpenSlideError::Format(
@@ -2631,4 +2641,25 @@ mod tests {
         0xda, 0x00, 0x0c, 0x03, 0x52, 0x00, 0x47, 0x00, 0x42, 0x00, 0x00, 0x3f, 0x00, 0x7f, 0x3f,
         0x9f, 0xdf, 0xff, 0xd9,
     ];
+
+    /// OPENSLIDE-B023: the payload size in a cell is checked before allocating.
+    #[test]
+    fn rejects_sqlite_payload_larger_than_the_file() {
+        let path =
+            std::env::temp_dir().join(format!("openslide-rs-payload-{}", std::process::id()));
+        std::fs::write(&path, [0; 8192]).unwrap();
+        let db = SqliteDatabase {
+            path: path.clone(),
+            page_size: 4096,
+            reserved_bytes: 0,
+            tables: Vec::new(),
+        };
+
+        let page = [0; 4096];
+        let err = db.read_cell_payload(&page, 0, usize::MAX / 4).unwrap_err();
+        assert!(format!("{err}").contains("larger than the file"), "{err}");
+        assert!(db.parse_leaf_table_cell(&page, 5000).is_err());
+
+        std::fs::remove_file(path).unwrap();
+    }
 }

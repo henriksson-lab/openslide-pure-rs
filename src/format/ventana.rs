@@ -1172,6 +1172,7 @@ impl BifTilemapLevel {
                 "Ventana BIF TIFF tile dimensions are zero".into(),
             ));
         }
+        crate::util::check_decoded_size(tile_width, tile_height)?;
 
         let compression = required_uint(tiff, dir, TAG_COMPRESSION)? as u16;
         if !matches!(
@@ -1401,7 +1402,7 @@ impl BifTilemapLevel {
                 self.decode_uncompressed_tile(&decoded)
             }
             COMPRESSION_ADOBE_DEFLATE | COMPRESSION_DEFLATE => {
-                let inflated = inflate_tiff_deflate(&raw)?;
+                let inflated = inflate_tiff_deflate(&raw, self.expected_tile_bytes()?)?;
                 self.decode_uncompressed_tile(&inflated)
             }
             other => Err(OpenSlideError::UnsupportedFormat(format!(
@@ -1612,7 +1613,9 @@ impl BifTilemapLevel {
                     }
                     COMPRESSION_NONE => raw,
                     COMPRESSION_PACKBITS => unpack_packbits(&raw, expected_plane_bytes)?,
-                    COMPRESSION_ADOBE_DEFLATE | COMPRESSION_DEFLATE => inflate_tiff_deflate(&raw)?,
+                    COMPRESSION_ADOBE_DEFLATE | COMPRESSION_DEFLATE => {
+                        inflate_tiff_deflate(&raw, expected_plane_bytes)?
+                    }
                     other => {
                         return Err(OpenSlideError::UnsupportedFormat(format!(
                             "Unsupported planar separate Ventana BIF TIFF compression {}",
@@ -2637,13 +2640,17 @@ fn visible_tile_crop(
     ))
 }
 
-fn inflate_tiff_deflate(raw: &[u8]) -> Result<Vec<u8>> {
+/// Inflate a TIFF chunk. Reading stops one byte after `max_len`, so that a small
+/// chunk cannot expand without limit.
+fn inflate_tiff_deflate(raw: &[u8], max_len: usize) -> Result<Vec<u8>> {
+    let limit = (max_len as u64).saturating_add(1);
     let mut inflated = Vec::new();
-    match ZlibDecoder::new(raw).read_to_end(&mut inflated) {
+    match ZlibDecoder::new(raw).take(limit).read_to_end(&mut inflated) {
         Ok(_) => Ok(inflated),
         Err(zlib_err) => {
             let mut fallback = Vec::new();
             DeflateDecoder::new(raw)
+                .take(limit)
                 .read_to_end(&mut fallback)
                 .map_err(|deflate_err| {
                     OpenSlideError::Decode(format!(
@@ -2656,7 +2663,7 @@ fn inflate_tiff_deflate(raw: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn unpack_packbits(raw: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(expected_len);
+    let mut out = Vec::with_capacity(crate::util::packbits_capacity(raw.len(), expected_len));
     let mut idx = 0usize;
     while idx < raw.len() && out.len() < expected_len {
         let header = raw[idx] as i8;
@@ -2739,14 +2746,10 @@ fn add_region_properties(
     tile_height: u64,
 ) {
     for (i, area) in bif.areas.iter().enumerate() {
-        props.insert(
-            properties::region_x(i),
-            ((bif.tile_advance_x * area.start_col as f64) as i64).to_string(),
-        );
-        props.insert(
-            properties::region_y(i),
-            ((bif.tile_advance_y * area.start_row as f64) as i64).to_string(),
-        );
+        // The place where the area is drawn, not that of its tiles in the TIFF
+        // grid as in the original (OPENSLIDE-B003)
+        props.insert(properties::region_x(i), (area.x as i64).to_string());
+        props.insert(properties::region_y(i), (area.y as i64).to_string());
         props.insert(
             properties::region_width(i),
             (bif.region_width(area, tile_width).ceil() as i64).to_string(),
@@ -2791,6 +2794,7 @@ fn read_associated_tiled_with_internal_decoder(
     let dir = tiff.directory(dir_index).ok_or_else(|| {
         OpenSlideError::Format(format!("Missing Ventana TIFF directory {dir_index}"))
     })?;
+    crate::util::check_decoded_size(width, height)?;
     let level = BifTilemapLevel::from_dir(&tiff, dir)?;
     let tiles_across = u64::from(width).div_ceil(u64::from(level.tile_width));
     let tiles_down = u64::from(height).div_ceil(u64::from(level.tile_height));
@@ -5821,5 +5825,37 @@ mod tests {
         };
         dicom_toolkit_jpeg2000::encode(pixels, width, height, components, 8, false, &options)
             .unwrap()
+    }
+
+    /// OPENSLIDE-B003: the properties give the place where an area is drawn.
+    #[test]
+    fn region_properties_match_where_the_areas_are_drawn() {
+        let path = temp_path("region-position.bif");
+        fs::write(
+            &path,
+            make_custom_bif_tilemap_tiff(
+                br#"<EncodeInfo><SlideStitchInfo><ImageInfo AOIScanned="1" Width="2" Height="2" NumRows="1" NumCols="1" Pos-X="0" Pos-Y="5"/><ImageInfo AOIScanned="1" Width="2" Height="2" NumRows="1" NumCols="1" Pos-X="7" Pos-Y="0"/></SlideStitchInfo><AoiOrigin><AOI0 OriginX="0" OriginY="0"/><AOI1 OriginX="2" OriginY="0"/></AoiOrigin></EncodeInfo>"#,
+            ),
+        )
+        .unwrap();
+
+        let slide = OpenSlide::open(&path).unwrap();
+        let region = |key: &str| -> i64 {
+            slide.properties()[&format!("openslide.region[1].{key}")]
+                .parse()
+                .unwrap()
+        };
+        let (x, y) = (region("x"), region("y"));
+        assert_eq!((x, y), (7, 5));
+        assert_eq!((region("width"), region("height")), (2, 2));
+        assert_eq!(slide.properties()["openslide.region[0].y"], "0");
+
+        // The region has the pixels of the second tile, and nothing else has them
+        let red = slide.read_region(0, x, y, 0, 2, 2).unwrap();
+        assert_eq!(red.data, vec![1, 4, 7, 10]);
+        let (w, h) = slide.level_dimensions(0).unwrap();
+        assert_eq!((w as i64, h as i64), (x + 2, y + 2));
+
+        let _ = fs::remove_file(path);
     }
 }

@@ -1874,6 +1874,7 @@ fn read_area(tiff: &TiffFile, dimension: &Dimension) -> Result<AreaInfo> {
             dimension.dir
         )));
     }
+    crate::util::check_decoded_size(tile_width, tile_height)?;
     let expected_tiles = tiles_across
         .checked_mul(tiles_down)
         .ok_or_else(|| OpenSlideError::Format("Leica tile count overflow".into()))?;
@@ -2284,7 +2285,8 @@ fn decode_area_tile(path: &Path, area: &Area, tile_no: u64) -> Result<LeicaTile>
             decode_uncompressed_tile(area, decode_w, decode_h, &decoded)
         }
         COMPRESSION_ADOBE_DEFLATE | COMPRESSION_DEFLATE if area.predictor == 1 => {
-            let inflated = inflate_tiff_deflate(&raw)?;
+            let inflated =
+                inflate_tiff_deflate(&raw, expected_tile_bytes(area, decode_w, decode_h)?)?;
             decode_uncompressed_tile(area, decode_w, decode_h, &inflated)
         }
         COMPRESSION_PACKBITS | COMPRESSION_ADOBE_DEFLATE | COMPRESSION_DEFLATE => {
@@ -2395,7 +2397,7 @@ fn decode_planar_area_tile(path: &Path, area: &Area, tile_no: u64) -> Result<Lei
                 unpack_packbits(&raw, expected_plane_bytes)?
             }
             COMPRESSION_ADOBE_DEFLATE | COMPRESSION_DEFLATE if area.predictor == 1 => {
-                inflate_tiff_deflate(&raw)?
+                inflate_tiff_deflate(&raw, expected_plane_bytes)?
             }
             COMPRESSION_PACKBITS | COMPRESSION_ADOBE_DEFLATE | COMPRESSION_DEFLATE => {
                 read_leica_tiff_chunk_bytes(
@@ -2653,6 +2655,7 @@ fn read_area_rgba(path: &Path, area: &Area) -> Result<RgbaImage> {
     let height = u32::try_from(area.height).map_err(|_| {
         OpenSlideError::UnsupportedFormat("Leica associated image is too tall".into())
     })?;
+    crate::util::check_decoded_size(width, height)?;
     let mut out = RgbaImage::new(width, height);
 
     for row in 0..area.tiles_down {
@@ -2783,13 +2786,17 @@ fn hash_tiff_level(hash: &mut OpenslideHash, tiff: &TiffFile, dir: usize) -> Res
     Ok(())
 }
 
-fn inflate_tiff_deflate(raw: &[u8]) -> Result<Vec<u8>> {
+/// Inflate a TIFF chunk. Reading stops one byte after `max_len`, so that a small
+/// chunk cannot expand without limit.
+fn inflate_tiff_deflate(raw: &[u8], max_len: usize) -> Result<Vec<u8>> {
+    let limit = (max_len as u64).saturating_add(1);
     let mut inflated = Vec::new();
-    match ZlibDecoder::new(raw).read_to_end(&mut inflated) {
+    match ZlibDecoder::new(raw).take(limit).read_to_end(&mut inflated) {
         Ok(_) => Ok(inflated),
         Err(zlib_err) => {
             let mut fallback = Vec::new();
             DeflateDecoder::new(raw)
+                .take(limit)
                 .read_to_end(&mut fallback)
                 .map_err(|deflate_err| {
                     OpenSlideError::Decode(format!(
@@ -3065,7 +3072,7 @@ fn expected_tile_bytes(area: &Area, width: u32, height: u32) -> Result<usize> {
 }
 
 fn unpack_packbits(raw: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(expected_len);
+    let mut out = Vec::with_capacity(crate::util::packbits_capacity(raw.len(), expected_len));
     let mut idx = 0usize;
     while idx < raw.len() && out.len() < expected_len {
         let header = raw[idx] as i8;

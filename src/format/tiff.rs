@@ -770,6 +770,7 @@ impl TiffLevel {
                 dir_index
             )));
         }
+        crate::util::check_decoded_size(tile_width, tile_height)?;
 
         let compression = dir
             .uint(tiff.endian, TAG_COMPRESSION)
@@ -1315,7 +1316,10 @@ impl GenericTiffSlide {
                         decode_uncompressed_tile(level, actual_w, actual_h, &decoded)?
                     }
                     COMPRESSION_ADOBE_DEFLATE | COMPRESSION_DEFLATE => {
-                        let inflated = inflate_tiff_deflate(&raw)?;
+                        let inflated = inflate_tiff_deflate(
+                            &raw,
+                            expected_tile_bytes(level, actual_w, actual_h)?,
+                        )?;
                         decode_uncompressed_tile(level, actual_w, actual_h, &inflated)?
                     }
                     COMPRESSION_JP2K_YCBCR | COMPRESSION_JP2K_RGB | COMPRESSION_JP2K => {
@@ -2361,13 +2365,17 @@ impl Sha256 {
     }
 }
 
-fn inflate_tiff_deflate(raw: &[u8]) -> Result<Vec<u8>> {
+/// Inflate a TIFF chunk. Reading stops one byte after `max_len`, so that a small
+/// chunk cannot expand without limit.
+fn inflate_tiff_deflate(raw: &[u8], max_len: usize) -> Result<Vec<u8>> {
+    let limit = (max_len as u64).saturating_add(1);
     let mut inflated = Vec::new();
-    match ZlibDecoder::new(raw).read_to_end(&mut inflated) {
+    match ZlibDecoder::new(raw).take(limit).read_to_end(&mut inflated) {
         Ok(_) => Ok(inflated),
         Err(zlib_err) => {
             let mut fallback = Vec::new();
             DeflateDecoder::new(raw)
+                .take(limit)
                 .read_to_end(&mut fallback)
                 .map_err(|deflate_err| {
                     OpenSlideError::Decode(format!(
@@ -3021,7 +3029,7 @@ fn decode_separate_tile(
                 COMPRESSION_ADOBE_DEFLATE | COMPRESSION_DEFLATE if level.predictor == 1 => {
                     let raw =
                         read_file_range(path, level.tile_offsets[index as usize], byte_count)?;
-                    inflate_tiff_deflate(&raw)?
+                    inflate_tiff_deflate(&raw, plane_byte_len)?
                 }
                 COMPRESSION_PACKBITS
                 | COMPRESSION_ADOBE_DEFLATE
@@ -3482,7 +3490,7 @@ fn expected_tile_bytes(level: &TiffLevel, width: u32, height: u32) -> Result<usi
 }
 
 fn unpack_packbits(raw: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(expected_len);
+    let mut out = Vec::with_capacity(crate::util::packbits_capacity(raw.len(), expected_len));
     let mut idx = 0usize;
     while idx < raw.len() && out.len() < expected_len {
         let header = raw[idx] as i8;
@@ -6144,5 +6152,34 @@ mod tests {
             _ => entry[8..12].copy_from_slice(&value.to_le_bytes()),
         }
         entries.push(entry);
+    }
+
+    /// OPENSLIDE-B023: a small chunk does not expand without limit.
+    #[test]
+    fn inflate_stops_after_the_expected_size() {
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+
+        let mut encoder = ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(&vec![7; 1 << 20]).unwrap();
+        let raw = encoder.finish().unwrap();
+
+        assert_eq!(inflate_tiff_deflate(&raw, 1 << 20).unwrap().len(), 1 << 20);
+        assert_eq!(inflate_tiff_deflate(&raw, 100).unwrap().len(), 101);
+    }
+
+    #[test]
+    fn rejects_tiles_too_large_to_decode() {
+        let mut entries = minimal_tiled_level_entries(2, 1);
+        entries.insert(TAG_TILEWIDTH, long_entry(u32::MAX));
+        entries.insert(TAG_TILELENGTH, long_entry(u32::MAX));
+        let tiff = TiffFile {
+            path: PathBuf::new(),
+            endian: Endian::Little,
+            directories: vec![TiffDirectory { entries }],
+        };
+
+        let err = TiffLevel::from_directory_with_reduced_check(&tiff, 0, false).unwrap_err();
+        assert!(format!("{err}").contains("too large"), "{err}");
     }
 }

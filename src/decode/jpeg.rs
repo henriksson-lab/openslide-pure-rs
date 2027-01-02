@@ -438,15 +438,9 @@ pub(crate) fn decode_jpeg_open_file_range_rgb(
     }
     let header_len = header_stop - header_start;
     let data_len = data_stop - data_start;
-    let header_len_usize = usize::try_from(header_len)
-        .map_err(|_| OpenSlideError::Decode("JPEG range is too large".into()))?;
-    let data_len_usize = usize::try_from(data_len)
-        .map_err(|_| OpenSlideError::Decode("JPEG range is too large".into()))?;
-
-    let mut header = vec![0; header_len_usize];
-    let mut data = vec![0; data_len_usize];
-    crate::util::read_file_range_into_from_open_file(file, file_len, header_start, &mut header)?;
-    crate::util::read_file_range_into_from_open_file(file, file_len, data_start, &mut data)?;
+    let header =
+        crate::util::read_file_range_from_open_file(file, file_len, header_start, header_len)?;
+    let data = crate::util::read_file_range_from_open_file(file, file_len, data_start, data_len)?;
 
     let sof_offset = sof_position
         .checked_sub(header_start)

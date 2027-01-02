@@ -110,12 +110,23 @@ impl TileGrid {
         let right = x + w;
         let bottom = y + h;
 
+        let col_start = ((x - self.max_extent_x) / self.tile_advance_x).floor() as i64;
+        let col_end = ((right - self.min_offset_x) / self.tile_advance_x).ceil() as i64;
+        let row_start = ((y - self.max_extent_y) / self.tile_advance_y).floor() as i64;
+        let row_end = ((bottom - self.min_offset_y) / self.tile_advance_y).ceil() as i64;
+        // The range grows with the largest offset of any tile, and the offsets are
+        // from the file. Go through the tiles instead if there are fewer of them.
+        let num_cells = col_end
+            .saturating_sub(col_start)
+            .saturating_mul(row_end.saturating_sub(row_start));
+
         if self.tile_advance_x <= 0.0
             || self.tile_advance_y <= 0.0
             || !self.min_offset_x.is_finite()
             || !self.min_offset_y.is_finite()
             || !self.max_extent_x.is_finite()
             || !self.max_extent_y.is_finite()
+            || num_cells > self.tiles.len() as i64
         {
             for (&(col, row), entry) in &self.tiles {
                 if tile_entry_overlaps(
@@ -133,10 +144,6 @@ impl TileGrid {
                 }
             }
         } else {
-            let col_start = ((x - self.max_extent_x) / self.tile_advance_x).floor() as i64;
-            let col_end = ((right - self.min_offset_x) / self.tile_advance_x).ceil() as i64;
-            let row_start = ((y - self.max_extent_y) / self.tile_advance_y).floor() as i64;
-            let row_end = ((bottom - self.min_offset_y) / self.tile_advance_y).ceil() as i64;
             for row in row_start..row_end {
                 for col in col_start..col_end {
                     let Some(entry) = self.tiles.get(&(col, row)) else {
@@ -270,5 +277,26 @@ mod tests {
         let coords: Vec<_> = tiles.into_iter().map(|(col, row, _)| (col, row)).collect();
 
         assert_eq!(coords, vec![(0, 0), (1, 0), (0, 1), (1, 1)]);
+    }
+
+    /// OPENSLIDE-B026: the range of cells that is searched grows with the largest
+    /// offset, which must not make small reads slow.
+    #[test]
+    fn tiles_in_region_with_a_far_tile_does_not_search_all_cells() {
+        let mut grid = TileGrid::new(1.0, 1.0);
+        for col in 0..4 {
+            grid.add_tile(col, 0, 0.0, 0.0, 1.0, 1.0, make_tile(col as i32));
+        }
+        grid.add_tile(4, 0, 2e9, 2e9, 1.0, 1.0, make_tile(4));
+
+        let near: Vec<_> = grid
+            .tiles_in_region(1.0, 0.0, 2.0, 1.0)
+            .into_iter()
+            .map(|(col, row, _)| (col, row))
+            .collect();
+        assert_eq!(near, [(1, 0), (2, 0)]);
+        let far = grid.tiles_in_region(2e9, 2e9, 10.0, 10.0);
+        assert_eq!(far.len(), 1);
+        assert_eq!((far[0].0, far[0].1), (4, 0));
     }
 }

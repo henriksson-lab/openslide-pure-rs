@@ -29,8 +29,7 @@ pub mod index;
 pub mod slidedat;
 pub mod tile;
 
-use std::collections::HashMap;
-use std::io::Read;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -134,17 +133,75 @@ fn mirax_hier_entries_or_extension_end<T>(
     }
 }
 
+/// Level 0 pixel positions of the camera images, by column and row.
+struct SlidePositions {
+    across: i32,
+    down: i32,
+    source: PositionSource,
+}
+
+enum PositionSource {
+    /// From the file, row by row
+    Table(Vec<(i32, i32)>),
+    /// No position map: multiples of the size of a camera image, less the overlap
+    Nominal { advance_x: f64, advance_y: f64 },
+}
+
+impl SlidePositions {
+    fn get(&self, xp: i32, yp: i32) -> Option<(i32, i32)> {
+        if xp >= self.across || yp >= self.down {
+            return None;
+        }
+        match &self.source {
+            PositionSource::Table(positions) => positions
+                .get(yp as usize * self.across as usize + xp as usize)
+                .copied(),
+            PositionSource::Nominal {
+                advance_x,
+                advance_y,
+            } => Some((
+                (f64::from(xp) * advance_x) as i32,
+                (f64::from(yp) * advance_y) as i32,
+            )),
+        }
+    }
+}
+
+/// Images of a zoom level that have at least one active camera position, by image
+/// coordinates in units of `image_concat`.
+///
+/// Going through the active positions, rather than through those of each image,
+/// keeps to the positions of the slide (OPENSLIDE-B027).
+fn images_with_active_positions(
+    active_positions: &HashSet<(i32, i32)>,
+    params: &tile::ZoomLevelParams,
+    image_divisions: i32,
+) -> HashSet<(i64, i64)> {
+    let concat = i64::from(params.image_concat);
+    let divisions = i64::from(image_divisions);
+    // Image i has positions i * concat / divisions and up
+    let image = |position: i32| {
+        let position = i64::from(position);
+        let i = ((position + 1) * divisions - 1) / concat;
+        (position < i * concat / divisions + i64::from(params.positions_per_tile)).then_some(i)
+    };
+    active_positions
+        .iter()
+        .filter_map(|&(xp, yp)| Some((image(xp)?, image(yp)?)))
+        .collect()
+}
+
 /// Read the slide position buffer from raw data.
 ///
 /// Each record is 9 bytes: 1 byte flag + 4 byte x + 4 byte y (little-endian).
-fn read_slide_position_buffer(data: &[u8], level_0_image_concat: i32) -> Result<Vec<i32>> {
+fn read_slide_position_buffer(data: &[u8], level_0_image_concat: i32) -> Result<Vec<(i32, i32)>> {
     const RECORD_SIZE: usize = 9;
     if !data.len().is_multiple_of(RECORD_SIZE) {
         return Err(OpenSlideError::Format("Unexpected buffer size".into()));
     }
 
     let count = data.len() / RECORD_SIZE;
-    let mut positions = Vec::with_capacity(count * 2);
+    let mut positions = Vec::with_capacity(count);
 
     for i in 0..count {
         let base = i * RECORD_SIZE;
@@ -168,8 +225,13 @@ fn read_slide_position_buffer(data: &[u8], level_0_image_concat: i32) -> Result<
             data[base + 8],
         ]);
 
-        positions.push(x * level_0_image_concat);
-        positions.push(y * level_0_image_concat);
+        positions.push(
+            x.checked_mul(level_0_image_concat)
+                .zip(y.checked_mul(level_0_image_concat))
+                .ok_or_else(|| {
+                    OpenSlideError::Format(format!("Slide position ({x}, {y}) is too large"))
+                })?,
+        );
     }
 
     Ok(positions)
@@ -298,16 +360,7 @@ impl MiraxSlide {
         );
 
         // Read slide positions
-        let npositions = (images_x / image_divisions) * (images_y / image_divisions);
-
-        let slide_positions = Self::load_slide_positions(
-            &sd,
-            &mut index,
-            npositions,
-            images_x,
-            image_divisions,
-            &zoom_params,
-        )?;
+        let slide_positions = Self::load_slide_positions(&sd, &mut index, &zoom_params)?;
 
         // --- EXTENSION (not in C OpenSlide): filter-level discovery ---
         //
@@ -372,8 +425,7 @@ impl MiraxSlide {
             // For FilterLevel_1 (e.g. offset 20), read records 20..20+zoom_level_count.
             // Only read as many zoom levels as we have entries for.
             let mut image_number: i32 = 0;
-            let mut active_positions: std::collections::HashSet<i32> =
-                std::collections::HashSet::new();
+            let mut active_positions = HashSet::new();
 
             for zoom_level in 0..zoom_level_count as usize {
                 // Cross-product address, not a running offset (spec §5.3).
@@ -388,6 +440,11 @@ impl MiraxSlide {
                 };
 
                 let lp = &zoom_params[zoom_level];
+                let active_images = if zoom_level > 0 && lp.positions_per_tile > 1 {
+                    images_with_active_positions(&active_positions, lp, image_divisions)
+                } else {
+                    HashSet::new()
+                };
 
                 for entry in &entries {
                     let x = entry.image_index % images_x;
@@ -430,20 +487,20 @@ impl MiraxSlide {
                     let tile_h = levels[zoom_level].level.tile_h;
 
                     for yi in 0..lp.tiles_per_image {
-                        let yy = y + yi * image_divisions;
+                        let yy = y.saturating_add(yi * image_divisions);
                         if yy >= images_y {
                             break;
                         }
 
                         for xi in 0..lp.tiles_per_image {
-                            let xx = x + xi * image_divisions;
+                            let xx = x.saturating_add(xi * image_divisions);
                             if xx >= images_x {
                                 break;
                             }
 
                             let xp = xx / image_divisions;
                             let yp = yy / image_divisions;
-                            let cp = yp * (images_x / image_divisions) + xp;
+                            let position = slide_positions.get(xp, yp);
 
                             // A tile whose level step is no larger than the FOV
                             // division count lies wholly inside one camera FOV.
@@ -456,27 +513,25 @@ impl MiraxSlide {
                             // cover these tiles).
                             if is_primary {
                                 if zoom_level == 0 {
-                                    if slide_positions[(cp * 2) as usize] == 0
-                                        && slide_positions[(cp * 2 + 1) as usize] == 0
-                                        && (xp != 0 || yp != 0)
-                                    {
+                                    if position.is_none() {
+                                        return Err(OpenSlideError::Format(format!(
+                                            "Image ({xx}, {yy}) is outside of the slide \
+                                             position map"
+                                        )));
+                                    }
+                                    if position == Some((0, 0)) && (xp != 0 || yp != 0) {
                                         continue;
                                     }
-                                    active_positions.insert(cp);
+                                    active_positions.insert((xp, yp));
                                 } else {
-                                    let mut found = false;
-                                    for ypp in yp..yp + lp.positions_per_tile {
-                                        for xpp in xp..xp + lp.positions_per_tile {
-                                            let cpp = ypp * (images_x / image_divisions) + xpp;
-                                            if active_positions.contains(&cpp) {
-                                                found = true;
-                                                break;
-                                            }
-                                        }
-                                        if found {
-                                            break;
-                                        }
-                                    }
+                                    let found = if lp.positions_per_tile > 1 {
+                                        active_images.contains(&(
+                                            i64::from(x / lp.image_concat),
+                                            i64::from(y / lp.image_concat),
+                                        ))
+                                    } else {
+                                        active_positions.contains(&(xp, yp))
+                                    };
                                     if !found {
                                         continue;
                                     }
@@ -497,32 +552,31 @@ impl MiraxSlide {
                             // image. Scaling a FOV position there applies a
                             // correction the pixels do not have, and stretches
                             // the level relative to level 0.
-                            let have_position = (cp * 2 + 1) < slide_positions.len() as i32;
-
-                            let (pos_x, pos_y) = if inside_one_fov && have_position {
-                                let image0_w = levels[0].level.image_width;
-                                let image0_h = levels[0].level.image_height;
-                                let pos0_x = slide_positions[(cp * 2) as usize]
-                                    + image0_w * (xx - xp * image_divisions);
-                                let pos0_y = slide_positions[(cp * 2 + 1) as usize]
-                                    + image0_h * (yy - yp * image_divisions);
-                                (
-                                    pos0_x as f64 / lp.image_concat as f64,
-                                    pos0_y as f64 / lp.image_concat as f64,
-                                )
-                            } else if inside_one_fov {
-                                // No position for this cell: fall back to the
-                                // advance grid, which honours the overlap.
-                                let tile_col = (x / lp.tile_count_divisor + xi) as f64;
-                                let tile_row = (y / lp.tile_count_divisor + yi) as f64;
-                                (tile_col * lp.tile_advance_x, tile_row * lp.tile_advance_y)
-                            } else {
-                                // Nominal grid: tile index × tile size, with no
-                                // overlap subtracted.
-                                let tile_col = (x / lp.tile_count_divisor + xi) as f64;
-                                let tile_row = (y / lp.tile_count_divisor + yi) as f64;
-                                (tile_col * tile_w, tile_row * tile_h)
-                            };
+                            let (pos_x, pos_y) =
+                                if let Some((fov_x, fov_y)) = position.filter(|_| inside_one_fov) {
+                                    let image0_w = i64::from(levels[0].level.image_width);
+                                    let image0_h = i64::from(levels[0].level.image_height);
+                                    let pos0_x = i64::from(fov_x)
+                                        + image0_w * i64::from(xx - xp * image_divisions);
+                                    let pos0_y = i64::from(fov_y)
+                                        + image0_h * i64::from(yy - yp * image_divisions);
+                                    (
+                                        pos0_x as f64 / lp.image_concat as f64,
+                                        pos0_y as f64 / lp.image_concat as f64,
+                                    )
+                                } else if inside_one_fov {
+                                    // No position for this cell: fall back to the
+                                    // advance grid, which honours the overlap.
+                                    let tile_col = (x / lp.tile_count_divisor + xi) as f64;
+                                    let tile_row = (y / lp.tile_count_divisor + yi) as f64;
+                                    (tile_col * lp.tile_advance_x, tile_row * lp.tile_advance_y)
+                                } else {
+                                    // Nominal grid: tile index × tile size, with no
+                                    // overlap subtracted.
+                                    let tile_col = (x / lp.tile_count_divisor + xi) as f64;
+                                    let tile_row = (y / lp.tile_count_divisor + yi) as f64;
+                                    (tile_col * tile_w, tile_row * tile_h)
+                                };
 
                             let tile_col = (x / lp.tile_count_divisor + xi) as i64;
                             let tile_row = (y / lp.tile_count_divisor + yi) as i64;
@@ -722,12 +776,9 @@ impl MiraxSlide {
     fn load_slide_positions(
         sd: &SlideDat,
         index: &mut IndexFile,
-        npositions: i32,
-        images_x: i32,
-        image_divisions: i32,
         zoom_params: &[tile::ZoomLevelParams],
-    ) -> Result<Vec<i32>> {
-        let slide_position_buffer_size = 9 * npositions;
+    ) -> Result<SlidePositions> {
+        let image_divisions = sd.general.image_divisions;
         let offsets = &sd.hierarchical.nonhier_offsets;
 
         // The compressed stitching layer wins when it declares a version; the
@@ -761,22 +812,19 @@ impl MiraxSlide {
                 record.size as i64,
             )?;
 
+            // Only whole camera images have a record, so an image at the right or
+            // bottom edge can be outside of the map
+            let across = sd.general.images_x / image_divisions;
+            let down = sd.general.images_y / image_divisions;
+            let slide_position_buffer_size = 9 * across as usize * down as usize;
+
             let data = if record_no == offsets.stitching_position {
-                // Decompress zlib
-                use flate2::read::ZlibDecoder;
-                let mut decoder = ZlibDecoder::new(&raw_data[..]);
-                let mut decompressed = Vec::new();
-                decoder.read_to_end(&mut decompressed).map_err(|e| {
-                    OpenSlideError::Format(format!("Error decompressing position buffer: {}", e))
-                })?;
-                if decompressed.len() != slide_position_buffer_size as usize {
-                    return Err(OpenSlideError::Format(
-                        "Slide position file not of the expected size".into(),
-                    ));
-                }
-                decompressed
+                crate::util::_openslide_inflate_buffer(&raw_data, slide_position_buffer_size)
+                    .map_err(|e| {
+                        OpenSlideError::Format(format!("Error decompressing position buffer: {e}"))
+                    })?
             } else {
-                if raw_data.len() != slide_position_buffer_size as usize {
+                if raw_data.len() != slide_position_buffer_size {
                     return Err(OpenSlideError::Format(
                         "Slide position file not of the expected size".into(),
                     ));
@@ -784,25 +832,28 @@ impl MiraxSlide {
                 raw_data
             };
 
-            read_slide_position_buffer(&data, zoom_params[0].image_concat)
+            Ok(SlidePositions {
+                across,
+                down,
+                source: PositionSource::Table(read_slide_position_buffer(
+                    &data,
+                    zoom_params[0].image_concat,
+                )?),
+            })
         } else {
-            // No position map -- fill in our own values
-            let image0_w = sd.zoom_levels[0].image_w;
-            let image0_h = sd.zoom_levels[0].image_h;
-            let overlap_x = sd.zoom_levels[0].overlap_x;
-            let overlap_y = sd.zoom_levels[0].overlap_y;
-            let positions_x = images_x / image_divisions;
-
-            let mut positions = vec![0i32; npositions as usize * 2];
-            for i in 0..npositions as usize {
-                positions[i * 2] = ((i as i32 % positions_x) as f64
-                    * (image0_w as f64 * image_divisions as f64 - overlap_x))
-                    as i32;
-                positions[i * 2 + 1] = ((i as i32 / positions_x) as f64
-                    * (image0_h as f64 * image_divisions as f64 - overlap_y))
-                    as i32;
-            }
-            Ok(positions)
+            // No position map -- use our own values. They are not limited to whole
+            // camera images, so round up.
+            let level0 = &sd.zoom_levels[0];
+            Ok(SlidePositions {
+                across: (sd.general.images_x - 1) / image_divisions + 1,
+                down: (sd.general.images_y - 1) / image_divisions + 1,
+                source: PositionSource::Nominal {
+                    advance_x: f64::from(level0.image_w) * f64::from(image_divisions)
+                        - level0.overlap_x,
+                    advance_y: f64::from(level0.image_h) * f64::from(image_divisions)
+                        - level0.overlap_y,
+                },
+            })
         }
     }
 
@@ -1684,7 +1735,7 @@ mod tests {
 
         assert_eq!(
             read_slide_position_buffer(&data, 5).unwrap(),
-            [10, 15, -5, 20]
+            [(10, 15), (-5, 20)]
         );
     }
 
@@ -2134,5 +2185,153 @@ mod tests {
             writer.write_image_data(&rgb).unwrap();
         }
         data
+    }
+
+    /// Write a slide with two zoom levels and images of 1x1 pixel, given as
+    /// positions of records in the two levels.
+    fn write_slide(
+        name: &str,
+        (images_x, images_y): (i32, i32),
+        divisions: i32,
+        concat_exponent: i32,
+        positions: Option<&[u8]>,
+        levels: [&[i32]; 2],
+    ) -> PathBuf {
+        const ID: &str = "0123456789ABCDEF0123456789ABCDEF";
+        let path =
+            std::env::temp_dir().join(format!("openslide-rs-{name}-{}.mrxs", std::process::id()));
+        let dir = path.with_extension("");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, b"").unwrap();
+
+        let nonhier = if positions.is_some() {
+            "NONHIER_COUNT=1\nNONHIER_0_NAME=VIMSLIDE_POSITION_BUFFER\nNONHIER_0_COUNT=1"
+        } else {
+            "NONHIER_COUNT=0"
+        };
+        let mut ini = format!(
+            "[GENERAL]\nSLIDE_ID={ID}\nIMAGENUMBER_X={images_x}\nIMAGENUMBER_Y={images_y}\n\
+             CameraImageDivisionsPerSide={divisions}\n\
+             [HIERARCHICAL]\nHIER_COUNT=1\n{nonhier}\nINDEXFILE=Index.dat\n\
+             HIER_0_NAME=Slide zoom level\nHIER_0_COUNT=2\n\
+             HIER_0_VAL_0_SECTION=L0\nHIER_0_VAL_1_SECTION=L1\n\
+             [DATAFILE]\nFILE_COUNT=1\nFILE_0=Data0000.dat\n"
+        );
+        for (level, exponent) in [0, concat_exponent].into_iter().enumerate() {
+            ini += &format!(
+                "[L{level}]\nIMAGE_CONCAT_FACTOR={exponent}\nOVERLAP_X=0\nOVERLAP_Y=0\n\
+                 MICROMETER_PER_PIXEL_X=1\nMICROMETER_PER_PIXEL_Y=1\nIMAGE_FILL_COLOR_BGR=0\n\
+                 IMAGE_FORMAT=JPEG\nDIGITIZER_WIDTH=1\nDIGITIZER_HEIGHT=1\n"
+            );
+        }
+        std::fs::write(dir.join("Slidedat.ini"), ini).unwrap();
+
+        let positions = positions.unwrap_or_default();
+        let mut data = ONE_PIXEL_JPEG.to_vec();
+        data.extend_from_slice(positions);
+        std::fs::write(dir.join("Data0000.dat"), data).unwrap();
+
+        // Header, root tables with 2 entries and 1 entry, then one page for each
+        let jpeg_len = ONE_PIXEL_JPEG.len() as i32;
+        let mut pages: Vec<Vec<i32>> = levels
+            .iter()
+            .map(|level| {
+                let records = level.iter().flat_map(|&i| [i, 0, jpeg_len, 0]);
+                [level.len() as i32, 0].into_iter().chain(records).collect()
+            })
+            .collect();
+        pages.push(vec![1, 0, 0, 0, jpeg_len, positions.len() as i32, 0]);
+        let roots = 5 + 32 + 8;
+        let mut words = vec![roots, roots + 8];
+        let mut offset = roots + 12;
+        for page in &pages {
+            words.push(offset);
+            offset += 4 * page.len() as i32;
+        }
+        words.extend(pages.into_iter().flatten());
+        let mut index = format!("01.02{ID}").into_bytes();
+        index.extend(words.into_iter().flat_map(i32::to_le_bytes));
+        std::fs::write(dir.join("Index.dat"), index).unwrap();
+        path
+    }
+
+    fn open_and_remove(path: PathBuf) -> Result<crate::OpenSlide> {
+        let slide = crate::OpenSlide::open(&path);
+        std::fs::remove_dir_all(path.with_extension("")).unwrap();
+        std::fs::remove_file(path).unwrap();
+        slide
+    }
+
+    /// OPENSLIDE-B012: an image at the edge can be outside of the position map.
+    #[test]
+    fn image_outside_of_position_map_is_an_error() {
+        // 3x3 images are one whole camera image of 2x2
+        let positions = Some([0u8; 9].as_slice());
+        let slide = open_and_remove(write_slide(
+            "map-in",
+            (3, 3),
+            2,
+            1,
+            positions,
+            [&[0, 4], &[0]],
+        ));
+        assert_eq!(slide.unwrap().debug_grid_tile_count(0, 0), 2);
+        for image in [2, 6, 8] {
+            let path = write_slide("map-out", (3, 3), 2, 1, positions, [&[0, image], &[0]]);
+            let err = open_and_remove(path).err().unwrap();
+            assert!(format!("{err}").contains("position map"), "{err}");
+        }
+    }
+
+    #[test]
+    fn slide_without_position_map_has_positions_for_partial_camera_images() {
+        let path = write_slide("no-map", (3, 3), 2, 1, None, [&[0, 2, 6, 8], &[0, 2, 6, 8]]);
+        let slide = open_and_remove(path).unwrap();
+        assert_eq!(slide.debug_grid_tile_count(0, 0), 4);
+        assert_eq!(slide.debug_grid_bounds(0, 0), Some((0.0, 0.0, 3.0, 3.0)));
+        assert_eq!(slide.debug_grid_tile_count(0, 1), 4);
+    }
+
+    /// OPENSLIDE-B027: only positions of the slide are searched.
+    #[test]
+    fn image_with_more_positions_than_the_slide_opens() {
+        let path = write_slide("concat", (3, 2), 1, 30, None, [&[0, 5], &[0]]);
+        let slide = open_and_remove(path).unwrap();
+        assert_eq!(slide.debug_grid_tile_count(0, 1), 1);
+    }
+
+    #[test]
+    fn images_with_active_positions_match_a_search_of_each_image() {
+        for divisions in 1..6 {
+            for exponent in 0..5 {
+                let params = compute_zoom_level_params(
+                    &[exponent],
+                    divisions,
+                    &[1],
+                    &[1],
+                    &[0.0],
+                    &[0.0],
+                    false,
+                    false,
+                )
+                .unwrap()
+                .remove(0);
+                if params.positions_per_tile == 1 {
+                    continue;
+                }
+                for position in 0..40 {
+                    let active = HashSet::from([(position, 0)]);
+                    let found = images_with_active_positions(&active, &params, divisions);
+                    let expected: HashSet<_> = (0..200)
+                        .filter(|i| {
+                            let first = i * params.image_concat / divisions;
+                            (first..first + params.positions_per_tile).contains(&position)
+                        })
+                        .map(|i| (i64::from(i), 0))
+                        .collect();
+                    assert_eq!(found, expected, "{divisions} {exponent} {position}");
+                }
+            }
+        }
     }
 }

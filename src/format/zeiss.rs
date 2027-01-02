@@ -32,6 +32,7 @@ fn zstd_decode_all(block: &CziSubBlock, src: &[u8]) -> Result<Vec<u8>> {
     }
 
     let expected = czi_uncompressed_size(block)?;
+    crate::util::check_zstd_size(payload.data.len(), expected)?;
     let mut decoded = vec![0u8; expected];
     let written = ZSTD_decompress(&mut decoded, payload.data);
     if ZSTD_isError(written) {
@@ -278,7 +279,8 @@ struct ZeissCompressedGrid {
     tiles_across: u64,
     tiles_down: u64,
     codec: LossyCodec,
-    block_indices: Vec<Option<usize>>,
+    /// Subblock of each cell that has one
+    block_indices: HashMap<u64, usize>,
 }
 
 struct ZeissSlide {
@@ -503,17 +505,12 @@ impl SlideBackend for ZeissSlide {
                 "Invalid compressed tile coordinates ({col}, {row}) for level {level}"
             )));
         }
-        let cell = usize::try_from(row * grid.tiles_across + col)
-            .map_err(|_| OpenSlideError::Format("Zeiss compressed tile index overflow".into()))?;
-        let block_index = grid
-            .block_indices
-            .get(cell)
-            .and_then(|index| *index)
-            .ok_or_else(|| {
-                OpenSlideError::UnsupportedFormat(
-                    "Zeiss CZI compressed tile cell has no source subblock".into(),
-                )
-            })?;
+        let cell = row * grid.tiles_across + col;
+        let block_index = grid.block_indices.get(&cell).copied().ok_or_else(|| {
+            OpenSlideError::UnsupportedFormat(
+                "Zeiss CZI compressed tile cell has no source subblock".into(),
+            )
+        })?;
         let block = &self.subblocks[block_index];
         let (offset, length) = zeiss_subblock_data_range_from_path(&self.path, block)?;
         let width = (level_data.width - col * u64::from(grid.tile_width))
@@ -688,11 +685,10 @@ fn zeiss_compressed_grid(
     let codec = zeiss_lossy_codec(path, first)?;
     let tiles_across = level.width.div_ceil(u64::from(tile_width));
     let tiles_down = level.height.div_ceil(u64::from(tile_height));
-    let cell_count = tiles_across
+    tiles_across
         .checked_mul(tiles_down)
-        .and_then(|count| usize::try_from(count).ok())
         .ok_or_else(|| "Zeiss CZI compressed tile grid is too large".to_string())?;
-    let mut block_indices = vec![None; cell_count];
+    let mut block_indices = HashMap::with_capacity(candidates.len());
 
     for (index, block) in candidates {
         let block_codec = zeiss_lossy_codec(path, block)?;
@@ -708,19 +704,19 @@ fn zeiss_compressed_grid(
         if col >= tiles_across || row >= tiles_down {
             return Err("Zeiss CZI compressed subblock lies outside the level grid".into());
         }
-        let cell = usize::try_from(row * tiles_across + col)
-            .map_err(|_| "Zeiss CZI compressed tile index overflow".to_string())?;
-        if block_indices[cell].is_some() {
+        if block_indices
+            .insert(row * tiles_across + col, index)
+            .is_some()
+        {
             return Err(
                 "Zeiss CZI compressed extraction does not support duplicate subblocks per tile"
                     .into(),
             );
         }
-        block_indices[cell] = Some(index);
     }
 
-    if block_indices.iter().all(Option::is_none) {
-        block_indices[0] = Some(first_index);
+    if block_indices.is_empty() {
+        block_indices.insert(0, first_index);
     }
     Ok(ZeissCompressedGrid {
         tile_width,
@@ -860,6 +856,7 @@ impl ZeissReadAt for crate::util::OpenSlideFile {
 
 impl ZeissReadAt for Cursor<&[u8]> {
     fn zeiss_read_exact_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        crate::util::check_file_range(self.get_ref().len() as u64, offset, len as u64)?;
         self.seek(SeekFrom::Start(offset))?;
         let mut buf = vec![0; len];
         self.read_exact(&mut buf)?;
@@ -913,7 +910,8 @@ fn read_subblock_directory(
     let payload_end = payload_start
         .checked_add(declared_payload_size)
         .ok_or_else(|| OpenSlideError::Format("Invalid Zeiss subblock directory size".into()))?;
-    let mut subblocks = Vec::with_capacity(entry_count as usize);
+    // Not reserved, as the count has not been compared with the size of the file
+    let mut subblocks = Vec::new();
     for _ in 0..entry_count {
         ensure_subblock_directory_available(offset, 32, payload_end, "directory entry")?;
         let entry = read_exact_at(file, offset, 32)?;
@@ -1860,8 +1858,7 @@ fn parse_scene_count(metadata_xml: &str) -> Result<usize> {
 }
 
 fn summarize_scenes(subblocks: &[CziSubBlock], scene_count: usize) -> Result<SceneSummary> {
-    let mut bounds = vec![(i64::MAX, i64::MAX, i64::MIN, i64::MIN); scene_count];
-    let mut max_downsample = vec![0u64; scene_count];
+    let mut scenes = BTreeSet::new();
     for (idx, block) in subblocks.iter().enumerate() {
         if block.scene < 0 || block.scene as usize >= scene_count {
             return Err(OpenSlideError::Format(format!(
@@ -1869,6 +1866,19 @@ fn summarize_scenes(subblocks: &[CziSubBlock], scene_count: usize) -> Result<Sce
                 block.scene
             )));
         }
+        scenes.insert(block.scene as usize);
+    }
+    // Check before allocating that there is a subblock for each scene, so that
+    // there are at least as many subblocks as scenes
+    if let Some(idx) = (0..scene_count).find(|idx| !scenes.contains(idx)) {
+        return Err(OpenSlideError::Format(format!(
+            "No subblocks for scene {idx}"
+        )));
+    }
+
+    let mut bounds = vec![(i64::MAX, i64::MAX, i64::MIN, i64::MIN); scene_count];
+    let mut max_downsample = vec![0u64; scene_count];
+    for block in subblocks {
         let scene = block.scene as usize;
         max_downsample[scene] = max_downsample[scene].max(block.downsample);
         if block.downsample != 1 {
@@ -1883,14 +1893,6 @@ fn summarize_scenes(subblocks: &[CziSubBlock], scene_count: usize) -> Result<Sce
         region.1 = region.1.min(y0);
         region.2 = region.2.max(x1);
         region.3 = region.3.max(y1);
-    }
-
-    for (idx, downsample) in max_downsample.iter().enumerate() {
-        if *downsample == 0 {
-            return Err(OpenSlideError::Format(format!(
-                "No subblocks for scene {idx}"
-            )));
-        }
     }
 
     let common_max_downsample = max_downsample.into_iter().min().unwrap_or(1);
@@ -4735,5 +4737,15 @@ mod tests {
 
     fn write_u64(data: &mut [u8], offset: usize, value: u64) {
         data[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// OPENSLIDE-B028: SizeS is checked before allocating for that many scenes.
+    #[test]
+    fn scene_summary_rejects_more_scenes_than_subblocks() {
+        let blocks = vec![minimal_zeiss_block(0, 1)];
+
+        let err = summarize_scenes(&blocks, usize::MAX).unwrap_err();
+
+        assert!(format!("{err}").contains("No subblocks for scene 1"));
     }
 }
