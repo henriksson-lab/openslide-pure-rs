@@ -23,13 +23,17 @@ use crate::upsampler::upsample_no_op;
 const MAX_SAMP_FACTOR: usize = 4;
 
 /// Represents an up-sampler function, this function will be called to upsample
-/// a down-sampled image
+/// a down-sampled image.
+///
+/// The row in the image above and below the input are needed for two output
+/// rows, `top` and `bottom`. Other functions only write to `top`.
 pub type UpSampler = fn(
     input: &[i16],
-    in_near: &[i16],
-    in_far: &[i16],
+    above: &[i16],
+    below: &[i16],
     scratch_space: &mut [i16],
-    output: &mut [i16],
+    top: &mut [i16],
+    bottom: &mut [i16],
 );
 
 /// Component Data from start of frame

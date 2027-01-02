@@ -755,7 +755,7 @@ impl DicomSlide {
         properties.insert(properties::PROPERTY_VENDOR.into(), "dicom".into());
         add_properties_dataset(&mut properties, "dicom", &meta);
         add_properties_dataset(&mut properties, "dicom", &dataset);
-        if let Some(barcode) = get_string(&dataset, TAG_BARCODE_VALUE) {
+        if let Some(barcode) = properties.get("dicom.BarcodeValue").cloned() {
             properties.insert(properties::PROPERTY_BARCODE.into(), barcode);
         }
         if let Some(series_instance_uid) = get_string(&dataset, TAG_SERIES_INSTANCE_UID) {
@@ -772,11 +772,6 @@ impl DicomSlide {
                 profile.len().to_string(),
             );
         }
-        insert_frame_plane_selection_properties(
-            &mut properties,
-            &frame_metadata,
-            frame_tile_map.as_ref(),
-        );
         let associated_images =
             discover_same_series_associated_images(path, Some(series_uid.as_str()))?;
         for (name, image) in &associated_images {
@@ -3099,63 +3094,6 @@ fn build_frame_tile_map(
     Ok(Some(map))
 }
 
-fn insert_frame_plane_selection_properties(
-    properties: &mut HashMap<String, String>,
-    frames: &[FrameMetadata],
-    frame_tile_map: Option<&HashMap<u64, u64>>,
-) {
-    if frames.is_empty() {
-        return;
-    }
-
-    let selected_optical_path_identifier = frames
-        .iter()
-        .find_map(|frame| frame.optical_path_identifier.clone());
-    let selected_z_offset = frames.iter().find_map(|frame| frame.z_offset.clone());
-    if let Some(value) = &selected_optical_path_identifier {
-        properties.insert("dicom.SelectedOpticalPathIdentifier".into(), value.clone());
-    }
-    if let Some(value) = &selected_z_offset {
-        properties.insert("dicom.SelectedZOffset".into(), value.clone());
-    }
-
-    let mut selected = 0usize;
-    let mut skipped = 0usize;
-    let mut unpositioned_selected = 0usize;
-    for frame in frames {
-        let optical_path_mismatch = selected_optical_path_identifier.is_some()
-            && frame.optical_path_identifier != selected_optical_path_identifier;
-        let z_mismatch = selected_z_offset.is_some() && frame.z_offset != selected_z_offset;
-        if optical_path_mismatch || z_mismatch {
-            skipped += 1;
-            continue;
-        }
-        selected += 1;
-        if frame.position.is_none() {
-            unpositioned_selected += 1;
-        }
-    }
-
-    properties.insert(
-        "dicom.PerFrameFunctionalGroups.SelectedFrameCount".into(),
-        selected.to_string(),
-    );
-    properties.insert(
-        "dicom.PerFrameFunctionalGroups.SkippedFrameCount".into(),
-        skipped.to_string(),
-    );
-    properties.insert(
-        "dicom.PerFrameFunctionalGroups.UnpositionedSelectedFrameCount".into(),
-        unpositioned_selected.to_string(),
-    );
-    if let Some(map) = frame_tile_map {
-        properties.insert(
-            "dicom.PerFrameFunctionalGroups.MappedTileCount".into(),
-            map.len().to_string(),
-        );
-    }
-}
-
 fn read_element(
     file: &mut impl DicomStream,
     explicit_vr: bool,
@@ -3655,7 +3593,11 @@ fn add_properties_dataset(
     elements: &[DicomElement],
 ) {
     for element in elements {
-        add_properties_element(properties, prefix, element);
+        // OpenSlide reads the metadata up to this sequence, which has an item
+        // for each of thousands of frames.
+        if element.tag != TAG_PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE {
+            add_properties_element(properties, prefix, element);
+        }
     }
 }
 
@@ -6565,31 +6507,9 @@ mod tests {
             slide.properties().get("dicom.TotalPixelMatrixFocalPlanes"),
             Some(&"1".to_string())
         );
-        assert_eq!(
-            slide
-                .properties()
-                .get("dicom.SelectedOpticalPathIdentifier"),
-            Some(&"bright".to_string())
-        );
-        assert!(slide.properties().get("dicom.SelectedZOffset").is_none());
-        assert_eq!(
-            slide
-                .properties()
-                .get("dicom.PerFrameFunctionalGroups.SelectedFrameCount"),
-            Some(&"2".to_string())
-        );
-        assert_eq!(
-            slide
-                .properties()
-                .get("dicom.PerFrameFunctionalGroups.SkippedFrameCount"),
-            Some(&"2".to_string())
-        );
-        assert_eq!(
-            slide
-                .properties()
-                .get("dicom.PerFrameFunctionalGroups.MappedTileCount"),
-            Some(&"2".to_string())
-        );
+        // Per-frame metadata is used, but not exported.
+        let exported = |name: &str| slide.properties().keys().any(|key| key.contains(name));
+        assert!(!exported("PerFrame") && !exported("Selected"));
         let red = slide.read_region(0, 0, 0, 0, 2, 1).unwrap();
         assert_eq!(red.data, vec![10, 20]);
         let _ = fs::remove_file(path);

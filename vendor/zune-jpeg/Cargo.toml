@@ -22,7 +22,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 x86 = []
 neon = []
 std = ["zune-core/std"]
-# NOTE: portable_simd requires Rust 1.87+
+# Has no effect; kept so that users of the feature still build
 portable_simd = []
 arith = []
 log = ["zune-core/log"]

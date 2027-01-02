@@ -197,6 +197,37 @@ struct TiffEntry {
 }
 
 impl TiffFile {
+    /// Make a file of directories that were read elsewhere, as `(tag, type, value)`.
+    pub(crate) fn from_directories(
+        path: &Path,
+        little_endian: bool,
+        directories: impl IntoIterator<Item = Vec<(u16, u16, Vec<u8>)>>,
+    ) -> Self {
+        let entry = |(tag, value_type, raw): (u16, u16, Vec<u8>)| {
+            let count = raw.len() as u64 / value_type_size(value_type).unwrap_or(1);
+            let entry = TiffEntry {
+                value_type,
+                count,
+                raw,
+            };
+            (tag, entry)
+        };
+        Self {
+            path: path.to_path_buf(),
+            endian: if little_endian {
+                Endian::Little
+            } else {
+                Endian::Big
+            },
+            directories: directories
+                .into_iter()
+                .map(|entries| TiffDirectory {
+                    entries: entries.into_iter().map(entry).collect(),
+                })
+                .collect(),
+        }
+    }
+
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let mut file = crate::util::_openslide_fopen(path)?;
         let (endian, bigtiff, first_ifd_offset) = Self::read_header(&mut file)?;
@@ -2064,6 +2095,14 @@ impl OpenslideHash {
             bytes_left -= to_read as u64;
         }
         Ok(())
+    }
+
+    pub(crate) fn openslide_hash_file(&mut self, filename: &Path) -> Result<()> {
+        let mut file = crate::util::_openslide_fopen(filename)?;
+        let size = u64::try_from(crate::util::_openslide_fsize(&mut file)?).map_err(|_| {
+            OpenSlideError::Format(format!("Negative file size for {}", filename.display()))
+        })?;
+        self.openslide_hash_file_part(filename, 0, size)
     }
 
     pub(crate) fn openslide_hash_disable(&mut self) {
@@ -5536,6 +5575,28 @@ pub(crate) mod tests {
         ));
         path.set_extension(name);
         path
+    }
+
+    /// The default read, and not only the one of the backend, knows gray files.
+    #[test]
+    fn default_read_of_a_gray_tiff_is_gray() {
+        let path = std::env::temp_dir().join(format!(
+            "openslide-rs-gray-default-{}.tiff",
+            std::process::id()
+        ));
+        let tile = |first: u8| (0..4).flat_map(|i| [first + i, 0, 0]).collect::<Vec<u8>>();
+        let tiff = make_tiled_tiff(
+            PHOTOMETRIC_BLACK_IS_ZERO,
+            PLANARCONFIG_CONTIG,
+            &[tile(10), tile(20)],
+        );
+        fs::write(&path, tiff).unwrap();
+        let slide = crate::OpenSlide::open(&path).unwrap();
+        let _ = fs::remove_file(path);
+
+        assert_eq!(slide.channel_count(), 1);
+        let pixels = slide.read_region_argb(0, 0, 0, 4, 1).unwrap();
+        assert_eq!(pixels, [0xff0a0a0a, 0xff0b0b0b, 0xff141414, 0xff151515]);
     }
 
     fn make_tiled_rgb_tiff() -> Vec<u8> {

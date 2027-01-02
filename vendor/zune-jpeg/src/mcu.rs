@@ -24,6 +24,7 @@ use crate::idct::choose_scaled_idct_func;
 use crate::marker::Marker;
 use crate::mcu_prog::get_marker;
 use crate::misc::{calculate_padded_width, setup_component_params};
+use crate::upsampler::choose_horizontal_samp_function;
 use crate::worker::{color_convert, upsample};
 use crate::JpegDecoder;
 
@@ -239,6 +240,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             .iter()
             .map(|(stride, rows)| vec![0; stride * rows])
             .collect();
+        let upsample_h2v1 = choose_horizontal_samp_function(&self.options);
         let mut expanded: [Vec<i16>; MAX_COMPONENTS] = core::array::from_fn(|_| Vec::new());
         let mut stream = B::new();
         let mut tmp = [0_i32; DCT_BLOCK];
@@ -339,8 +341,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     expanded.resize(y_stride * stripe_rows, 0);
                     for (y, row) in expanded.chunks_exact_mut(y_stride).enumerate() {
                         let src = &planes[index][y / v_scale * src_stride..][..src_width];
-                        if (h_scale, v_scale) == (2, 1) && block_output > 1 && src_width > 2 {
-                            upsample_h2v1_libjpeg(src, row);
+                        if (h_scale, v_scale) == (2, 1) && block_output > 1 {
+                            let row = &mut row[..2 * src_width];
+                            upsample_h2v1(src, &[], &[], &mut [], row, &mut []);
                         } else {
                             for (src, row) in src.iter().zip(row.chunks_mut(h_scale)) {
                                 row.fill(*src);
@@ -1587,12 +1590,17 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
         if self.is_interleaved && self.options.jpeg_get_out_colorspace() != ColorSpace::Luma {
             for comp in comps.iter_mut() {
+                let inside = (
+                    (width * comp.horizontal_sample).div_ceil(self.h_max),
+                    (usize::from(self.info.height) * comp.vertical_sample).div_ceil(self.v_max),
+                );
                 upsample(
                     comp,
                     mcu_height,
                     i,
                     upsampler_scratch_space,
                     is_vertically_sampled,
+                    inside,
                 )?;
             }
 
@@ -1701,14 +1709,4 @@ pub(crate) enum McuContinuation {
     /// The DNL marker was found and parsed. The scan is complete and
     /// `info.height` has been updated to the actual number of lines.
     DnlFound,
-}
-
-/// Double the width of a row as `h2v1_fancy_upsample` of libjpeg does.
-fn upsample_h2v1_libjpeg(input: &[i16], output: &mut [i16]) {
-    let last = input.len() - 1;
-    for (x, pair) in output.chunks_exact_mut(2).take(input.len()).enumerate() {
-        let near = input[x] * 3;
-        pair[0] = if x == 0 { input[0] } else { (near + input[x - 1] + 1) >> 2 };
-        pair[1] = if x == last { input[x] } else { (near + input[x + 1] + 2) >> 2 };
-    }
 }

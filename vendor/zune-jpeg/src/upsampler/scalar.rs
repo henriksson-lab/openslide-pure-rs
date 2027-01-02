@@ -6,115 +6,96 @@
  * You can redistribute it or modify it under terms of the MIT, Apache License or Zlib license
  */
 
+//! The filters give the same samples as the "fancy" upsampling of libjpeg-turbo,
+//! whose rounding alternates between neighbouring samples.
+//!
+//! The functions are inlined in callers that are compiled for other targets, so
+//! the loops are written for the compiler to vectorize.
+
+/// Make rows of twice the width, from sums with a weight of `1 << (SHIFT - 2)`.
+///
+/// Each sample is 3/4 of the nearer input and 1/4 of the further one. The first
+/// and the last have no further input.
+#[inline(always)]
+fn double_width<const SHIFT: i16>(
+    input: &[i16], output: &mut [i16], round_left: i16, round_right: i16,
+) {
+    let n = input.len();
+    assert_eq!(n * 2, output.len());
+    let (Some(&first), Some(&last)) = (input.first(), input.last()) else {
+        return;
+    };
+    output[0] = (4 * first + round_left) >> SHIFT;
+    output[2 * n - 1] = (4 * last + round_right) >> SHIFT;
+    if n == 1 {
+        return;
+    }
+    output[1] = (3 * first + input[1] + round_right) >> SHIFT;
+    output[2 * n - 2] = (3 * last + input[n - 2] + round_left) >> SHIFT;
+
+    let pairs = output[2..2 * n - 2].chunks_exact_mut(2);
+    for (((pair, near), left), right) in
+        pairs.zip(&input[1..n - 1]).zip(&input[..n - 2]).zip(&input[2..])
+    {
+        let near = 3 * near;
+        pair[0] = (near + left + round_left) >> SHIFT;
+        pair[1] = (near + right + round_right) >> SHIFT;
+    }
+}
+
+/// Libjpeg only interpolates horizontally if there are more than two samples.
+#[inline(always)]
+fn repeat_horizontal(input: &[i16], output: &mut [i16]) {
+    for (pair, sample) in output.chunks_exact_mut(2).zip(input) {
+        pair.fill(*sample);
+    }
+}
+
+#[inline(always)]
 pub fn upsample_horizontal(
-    input: &[i16], _ref: &[i16], _in_near: &[i16], _scratch: &mut [i16], output: &mut [i16],
+    input: &[i16], _above: &[i16], _below: &[i16], _scratch: &mut [i16], output: &mut [i16],
+    _bottom: &mut [i16],
 ) {
-    assert_eq!(
-        input.len() * 2,
-        output.len(),
-        "Input length is not half the size of the output length"
-    );
-    assert!(
-        output.len() > 4 && input.len() > 2,
-        "Too Short of a vector, cannot upsample"
-    );
-
-    output[0] = input[0];
-    output[1] = (input[0] * 3 + input[1] + 2) >> 2;
-
-    // This code is written for speed and not readability
-    //
-    // The readable code is
-    //
-    //      for i in 1..input.len() - 1{
-    //         let sample = 3 * input[i] + 2;
-    //         out[i * 2] = (sample + input[i - 1]) >> 2;
-    //         out[i * 2 + 1] = (sample + input[i + 1]) >> 2;
-    //     }
-    //
-    // The output of a pixel is determined by it's surrounding neighbours but we attach more weight to it's nearest
-    // neighbour (input[i]) than to the next nearest neighbour.
-
-    for (output_window, input_window) in output[2..].chunks_exact_mut(2).zip(input.windows(3)) {
-        let sample = 3 * input_window[1] + 2;
-
-        output_window[0] = (sample + input_window[0]) >> 2;
-        output_window[1] = (sample + input_window[2]) >> 2;
+    if input.len() > 2 {
+        double_width::<2>(input, output, 1, 2);
+    } else {
+        repeat_horizontal(input, output);
     }
-    // Get lengths
-    let out_len = output.len() - 2;
-    let input_len = input.len() - 2;
-
-    // slice the output vector
-    let f_out = &mut output[out_len..];
-    let i_last = &input[input_len..];
-
-    // write out manually..
-    f_out[0] = (3 * i_last[1] + i_last[0] + 2) >> 2;
-    f_out[1] = i_last[1];
 }
+
+#[inline(always)]
 pub fn upsample_vertical(
-    input: &[i16], in_near: &[i16], in_far: &[i16], _scratch_space: &mut [i16], output: &mut [i16],
+    input: &[i16], above: &[i16], below: &[i16], _scratch: &mut [i16], top: &mut [i16],
+    bottom: &mut [i16],
 ) {
-    assert_eq!(input.len() * 2, output.len());
-    assert_eq!(in_near.len(), input.len());
-    assert_eq!(in_far.len(), input.len());
-
-    let middle = output.len() / 2;
-
-    let (out_top, out_bottom) = output.split_at_mut(middle);
-
-    // for the first row, closest row is in_near
-    for ((near, far), x) in input.iter().zip(in_near.iter()).zip(out_top) {
-        *x = (((3 * near) + 2) + far) >> 2;
-    }
-    // for the second row, the closest row to input is in_far
-    for ((near, far), x) in input.iter().zip(in_far.iter()).zip(out_bottom) {
-        *x = (((3 * near) + 2) + far) >> 2;
+    for (output, further, round) in [(top, above, 1), (bottom, below, 2)] {
+        for ((output, near), further) in output.iter_mut().zip(input).zip(further) {
+            *output = (3 * near + further + round) >> 2;
+        }
     }
 }
 
+#[inline(always)]
 pub fn upsample_hv(
-    input: &[i16], in_near: &[i16], in_far: &[i16], scratch_space: &mut [i16], output: &mut [i16],
+    input: &[i16], above: &[i16], below: &[i16], scratch: &mut [i16], top: &mut [i16],
+    bottom: &mut [i16],
 ) {
-    assert_eq!(input.len() * 4, output.len());
-
-    assert!(input.len() * 2 <= scratch_space.len());
-    let scratch_space = &mut scratch_space[..input.len() * 2];
-
-    let mut t = [0];
-    upsample_vertical(input, in_near, in_far, &mut t, scratch_space);
-    // horizontal upsampling must be done separate for every line
-    // Otherwise it introduces artifacts that may cause the edge colors
-    // to appear on the other line.
-
-    // Since this is called for two scanlines/widths currently
-    // splitting the inputs and outputs into half ensures we only handle
-    // one scanline per iteration
-    let scratch_half = scratch_space.len() / 2;
-
-    let output_half = output.len() / 2;
-
-    upsample_horizontal(
-        &scratch_space[..scratch_half],
-        &[],
-        &[],
-        &mut t,
-        &mut output[..output_half],
-    );
-
-    upsample_horizontal(
-        &scratch_space[scratch_half..],
-        &[],
-        &[],
-        &mut t,
-        &mut output[output_half..],
-    );
+    let sums = &mut scratch[..input.len()];
+    for (output, further) in [(top, above), (bottom, below)] {
+        if input.len() <= 2 {
+            repeat_horizontal(input, output);
+            continue;
+        }
+        for ((sum, near), further) in sums.iter_mut().zip(input).zip(further) {
+            *sum = 3 * near + further;
+        }
+        double_width::<4>(sums, output, 8, 7);
+    }
 }
 
 pub fn upsample_generic(
-    input: &[i16], _in_near: &[i16], _in_far: &[i16], _scratch_space: &mut [i16],
-    output: &mut [i16],
+    input: &[i16], _above: &[i16], _below: &[i16], _scratch: &mut [i16], output: &mut [i16],
+    _bottom: &mut [i16],
 ) {
     // use nearest sample
     let difference = output.len() / input.len();

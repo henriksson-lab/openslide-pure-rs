@@ -865,6 +865,21 @@ impl OpenSlide {
         w: u32,
         h: u32,
     ) -> Result<RgbaImage> {
+        self.read_region_with(x, y, level, w, h, &|x, y, w, h| {
+            self.backend.read_region_rgba(channels, x, y, level, w, h)
+        })
+    }
+
+    /// Clip, split in chunks and keep errors, as `openslide_read_region()`.
+    fn read_region_with(
+        &self,
+        x: i64,
+        y: i64,
+        level: u32,
+        w: u32,
+        h: u32,
+        read: &dyn Fn(i64, i64, u32, u32) -> Result<RgbaImage>,
+    ) -> Result<RgbaImage> {
         if self.has_terminal_error() {
             return Ok(RgbaImage::new(w, h));
         }
@@ -872,7 +887,7 @@ impl OpenSlide {
             return Ok(RgbaImage::new(w, h));
         }
         if w > READ_REGION_CHUNK || h > READ_REGION_CHUNK {
-            return self.read_region_rgba_chunked(channels, x, y, level, w, h);
+            return self.read_region_rgba_chunked(x, y, level, w, h, read);
         }
         if x < 0 || y < 0 {
             let Some((src_x, src_y, dst_x, dst_y, clipped_w, clipped_h)) =
@@ -880,23 +895,21 @@ impl OpenSlide {
             else {
                 return Ok(RgbaImage::new(w, h));
             };
-            let clipped = self
-                .backend
-                .read_region_rgba(channels, src_x, src_y, level, clipped_w, clipped_h)
+            let clipped = read(src_x, src_y, clipped_w, clipped_h)
                 .map_err(|err| self.record_terminal_error(err))?;
             let mut out = RgbaImage::new(w, h);
             blit_rgba(&clipped, &mut out, dst_x, dst_y);
             return Ok(out);
         }
-        self.backend
-            .read_region_rgba(channels, x, y, level, w, h)
-            .map_err(|err| self.record_terminal_error(err))
+        read(x, y, w, h).map_err(|err| self.record_terminal_error(err))
     }
 
     /// Read a default RGB region as OpenSlide-compatible premultiplied ARGB.
     pub fn read_region_argb(&self, x: i64, y: i64, level: u32, w: u32, h: u32) -> Result<Vec<u32>> {
-        self.read_region_rgba([Some(0), Some(1), Some(2), None], x, y, level, w, h)
-            .map(|image| rgba_to_premultiplied_argb(&image.data))
+        self.read_region_with(x, y, level, w, h, &|x, y, w, h| {
+            self.backend.read_region_default(x, y, level, w, h)
+        })
+        .map(|image| rgba_to_premultiplied_argb(&image.data))
     }
 
     /// Read a default RGB region as premultiplied ARGB into a caller-provided buffer.
@@ -988,12 +1001,12 @@ impl OpenSlide {
 
     fn read_region_rgba_chunked(
         &self,
-        channels: [Option<u32>; 4],
         x: i64,
         y: i64,
         level: u32,
         w: u32,
         h: u32,
+        read: &dyn Fn(i64, i64, u32, u32) -> Result<RgbaImage>,
     ) -> Result<RgbaImage> {
         let ds = self.level_downsample(level).unwrap_or(-1.0);
         let mut out = RgbaImage::new(w, h);
@@ -1005,7 +1018,7 @@ impl OpenSlide {
                 let chunk_h = (h - dst_y).min(READ_REGION_CHUNK);
                 let sx = x + (f64::from(dst_x) * ds) as i64;
                 let sy = y + (f64::from(dst_y) * ds) as i64;
-                let chunk = self.read_region_rgba(channels, sx, sy, level, chunk_w, chunk_h)?;
+                let chunk = self.read_region_with(sx, sy, level, chunk_w, chunk_h, read)?;
                 blit_rgba(&chunk, &mut out, dst_x, dst_y);
             }
         }

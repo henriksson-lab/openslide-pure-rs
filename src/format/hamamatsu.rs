@@ -16,6 +16,7 @@ use crate::compressed::{
 use crate::decode::compositor::read_at_fraction;
 use crate::decode::{self, ImageFormat};
 use crate::error::{OpenSlideError, Result};
+use crate::format::tiff::{self, OpenslideHash};
 use crate::format::SlideBackend;
 use crate::pixel::{GrayImage, RgbaImage};
 use crate::properties;
@@ -52,6 +53,7 @@ const TIFFTAG_XRESOLUTION: u16 = 282;
 const TIFFTAG_YRESOLUTION: u16 = 283;
 const TIFFTAG_PLANARCONFIG: u16 = 284;
 const TIFFTAG_RESOLUTIONUNIT: u16 = 296;
+const TIFFTAG_ICCPROFILE: u16 = 34675;
 const TIFFTAG_TILEWIDTH: u16 = 322;
 const TIFFTAG_TILELENGTH: u16 = 323;
 const TIFFTAG_TILEOFFSETS: u16 = 324;
@@ -379,6 +381,22 @@ impl HamamatsuSlide {
         if let Some(level0) = levels.first() {
             add_properties(&ini, group, level0, &mut properties);
         }
+        if let Some(LevelSource::Vms { image_files, .. }) = levels.first().map(|l| &l.source) {
+            let comment = image_files.first().map(|path| read_jpeg_comment(path));
+            if let Some(comment) = comment.transpose()?.flatten() {
+                properties.insert(properties::PROPERTY_COMMENT.into(), comment);
+            }
+        }
+        let map_file = get_key_value_any(&ini, group, &[KEY_MAP_FILE])
+            .and_then(|name| resolve_sidecar_path(dirname, &name));
+        if let Some(map_file) = map_file {
+            let mut quickhash1 = OpenslideHash::openslide_hash_quickhash1_create();
+            quickhash1.openslide_hash_file(path)?;
+            quickhash1.openslide_hash_file(&map_file)?;
+            if let Some(value) = quickhash1.openslide_hash_get_string() {
+                properties.insert(properties::PROPERTY_QUICKHASH1.into(), value);
+            }
+        }
 
         let mut associated_images = HashMap::new();
         if let Some(image_path) = get_key_value_any(&ini, &group, &[KEY_MACRO_IMAGE]) {
@@ -429,6 +447,8 @@ impl HamamatsuSlide {
         let mut candidate_levels = Vec::new();
         let mut fallback_levels = Vec::new();
         let mut associated_images = HashMap::new();
+        // The smallest stored level, which the quickhash is made of.
+        let mut smallest = None;
 
         for (dir_index, dir) in tiff.dirs.iter().enumerate() {
             let width = match dir.first_uint(TIFFTAG_IMAGEWIDTH) {
@@ -459,6 +479,9 @@ impl HamamatsuSlide {
             if lens > 0.0 {
                 let focal_plane = dir.first_sint(NDPI_FOCAL_PLANE).unwrap_or(0);
                 if focal_plane == 0 {
+                    if smallest.is_none_or(|(smallest, _)| width < smallest) {
+                        smallest = Some((width, dir_index));
+                    }
                     add_ndpi_level_with_scaled(
                         &mut candidate_levels,
                         Level {
@@ -518,6 +541,19 @@ impl HamamatsuSlide {
 
         let mut properties = HashMap::new();
         properties.insert(properties::PROPERTY_VENDOR.into(), "hamamatsu".into());
+        if let Some((_, dir)) = smallest {
+            let directories = [&tiff.dirs[0], &tiff.dirs[dir]].map(TiffDir::baseline_entries);
+            let little_endian = matches!(tiff.endian, Endian::Little);
+            let tiff = tiff::TiffFile::from_directories(path, little_endian, directories);
+            tiff::openslide_tifflike_init_properties_and_hash(
+                &mut properties,
+                &tiff,
+                1,
+                0,
+                0,
+                &[],
+            )?;
+        }
         if let Some(dir0) = tiff.dirs.first() {
             ndpi_set_props(dir0, &mut properties);
         }
@@ -1814,6 +1850,33 @@ fn normalize_levels(mut levels: Vec<Level>) -> Result<Vec<Level>> {
         level.downsample = (ds_y + ds_x) / 2.0;
     }
     Ok(levels)
+}
+
+/// The first comment before the image data of a JPEG file, up to a NUL.
+fn read_jpeg_comment(path: &Path) -> Result<Option<String>> {
+    const MARKER_COM: u8 = 0xfe;
+    const MARKER_SOS: u8 = 0xda;
+    let mut file = crate::util::_openslide_fopen(path)?;
+    let file_len = u64::try_from(crate::util::_openslide_fsize(&mut file)?).unwrap_or(0);
+    let data = crate::util::read_file_range(path, 0, file_len.min(1024 * 1024))?;
+    let mut pos = 2;
+    while let Some(&[0xff, marker, high, low]) = data.get(pos..pos + 4) {
+        if marker == 0xff {
+            pos += 1;
+            continue;
+        }
+        let end = pos + 2 + usize::from(u16::from_be_bytes([high, low]));
+        match marker {
+            MARKER_SOS => break,
+            MARKER_COM => {
+                let text = data.get(pos + 4..end).unwrap_or_default();
+                let text = text.split(|&byte| byte == 0).next().unwrap_or_default();
+                return Ok(Some(String::from_utf8_lossy(text).into_owned()));
+            }
+            _ => pos = end,
+        }
+    }
+    Ok(None)
 }
 
 fn read_jpeg_dimensions_and_size(path: &Path) -> Result<(u64, u64, u64)> {
@@ -5397,6 +5460,16 @@ impl TiffDir {
         self.entries.get(&tag)?.tiff_ascii_string()
     }
 
+    /// The entries with standard tags. An ICC profile is left out, as
+    /// OpenSlide does not read it from NDPI files.
+    fn baseline_entries(&self) -> Vec<(u16, u16, Vec<u8>)> {
+        self.entries
+            .iter()
+            .filter(|(&tag, _)| tag < TIFFTAG_ICCPROFILE)
+            .map(|(&tag, value)| (tag, value.field_type, value.data.clone()))
+            .collect()
+    }
+
     fn bytes(&self, tag: u16) -> Option<Vec<u8>> {
         Some(self.entries.get(&tag)?.data.clone())
     }
@@ -7301,6 +7374,77 @@ mod tests {
             out.extend_from_slice(chunk);
         }
         out
+    }
+
+    /// The quickhash is made of the image data of the smallest level and the
+    /// text tags of the first directory.
+    #[test]
+    fn ndpi_has_tiff_properties_and_quickhash() {
+        const TIFFTAG_MAKE: u16 = 271;
+        let dir = unique_temp_dir("hamamatsu-ndpi-quickhash");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("slide.ndpi");
+        // the text of the property map becomes the one of a standard tag
+        let mut data = minimal_ndpi();
+        let entry = NDPI_PROPERTY_MAP.to_le_bytes();
+        let entry = data.windows(2).position(|tag| tag == entry).unwrap();
+        data[entry..entry + 2].copy_from_slice(&TIFFTAG_MAKE.to_le_bytes());
+        fs::write(&path, data).unwrap();
+
+        let slide = OpenSlide::open(&path).unwrap();
+
+        let make = slide.properties()["tiff.Make"].as_str();
+        assert!(make.starts_with("CustomOne=alpha\r\n"));
+        assert_eq!(slide.properties()["tiff.ResolutionUnit"], "inch");
+        let mut expected = OpenslideHash::openslide_hash_quickhash1_create();
+        expected.openslide_hash_data(&ndpi_pixel_data());
+        for (name, value) in [
+            ("tiff.ImageDescription", None),
+            ("tiff.Make", Some(make)),
+            ("tiff.Model", None),
+            ("tiff.Software", None),
+            ("tiff.DateTime", None),
+            ("tiff.Artist", None),
+            ("tiff.HostComputer", None),
+            ("tiff.Copyright", None),
+            ("tiff.DocumentName", None),
+        ] {
+            expected.openslide_hash_string(Some(name));
+            expected.openslide_hash_string(value);
+        }
+        assert_eq!(
+            slide.properties().get(properties::PROPERTY_QUICKHASH1),
+            expected.openslide_hash_get_string().as_ref()
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The comment is the one of the first image, and the quickhash is made of
+    /// the key file and the map file.
+    #[test]
+    fn vms_has_comment_and_quickhash() {
+        let dir = unique_temp_dir("hamamatsu-vms-quickhash");
+        fs::create_dir_all(&dir).unwrap();
+        let key_file = "[Virtual Microscope Specimen]\nNoJpegColumns=1\nNoJpegRows=1\n\
+                        MapFile=map.jpg\nImageFile=image.jpg\n";
+        let map = minimal_jpeg(16, 16);
+        let mut image = minimal_jpeg(64, 64);
+        image.splice(2..2, *b"\xff\xfe\x00\x09slide\0\0");
+        fs::write(dir.join("slide.vms"), key_file).unwrap();
+        fs::write(dir.join("map.jpg"), &map).unwrap();
+        fs::write(dir.join("image.jpg"), image).unwrap();
+
+        let slide = OpenSlide::open(dir.join("slide.vms")).unwrap();
+
+        assert_eq!(slide.properties()[properties::PROPERTY_COMMENT], "slide");
+        let mut expected = OpenslideHash::openslide_hash_quickhash1_create();
+        expected.openslide_hash_data(key_file.as_bytes());
+        expected.openslide_hash_data(&map);
+        assert_eq!(
+            slide.properties().get(properties::PROPERTY_QUICKHASH1),
+            expected.openslide_hash_get_string().as_ref()
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// OPENSLIDE-B024: the number of images is checked before allocating.

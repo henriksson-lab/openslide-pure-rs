@@ -634,10 +634,17 @@ impl MiraxSlide {
             );
         }
 
-        let channels: Vec<ChannelMapping> = if filter_channels.is_empty() {
-            // No filter hierarchy: three channels in slots 0, 1, 2 of every
-            // tile. Name them after the colour the slot resolves to.
-            let bgr = *level_is_bgr.get(&0).unwrap_or(&true);
+        // An exported brightfield slide has one filter, which stands for all
+        // three colours and not for the slot it names.
+        let is_color = match filter_channels.as_slice() {
+            [] => true,
+            [_] => sd.general.slide_type.as_deref() == Some("SLIDE_TYPE_BRIGHTFIELD"),
+            _ => false,
+        };
+        let channels: Vec<ChannelMapping> = if is_color {
+            // Three channels in slots 0, 1, 2 of every tile. Name them after
+            // the colour the slot resolves to.
+            let bgr = *level_is_bgr.get(&filter_levels[0]).unwrap_or(&true);
             (0..3u32)
                 .map(|slot| {
                     let plane = if bgr { 2 - slot } else { slot };
@@ -1314,6 +1321,12 @@ impl SlideBackend for MiraxSlide {
         Ok(output)
     }
 
+    /// OpenSlide shows the colours of the tiles in the first filter level,
+    /// whatever the channels are.
+    fn read_region_default(&self, x: i64, y: i64, level: u32, w: u32, h: u32) -> Result<RgbaImage> {
+        self.read_planes(0, [Some(0), Some(1), Some(2), None], x, y, level, w, h)
+    }
+
     fn read_region_rgba(
         &self,
         channels: [Option<u32>; 4],
@@ -1333,50 +1346,8 @@ impl SlideBackend for MiraxSlide {
             }
         }
 
-        if let Some((filter_level_idx, cairo_channels)) =
-            self.same_filter_level_cairo_channels(channels)
-        {
-            let levels = self
-                .filter_level_grids
-                .get(filter_level_idx)
-                .ok_or_else(|| {
-                    OpenSlideError::Format(format!("Filter level {filter_level_idx} not found"))
-                })?;
-            let level_data = levels.get(level as usize).ok_or_else(|| {
-                OpenSlideError::InvalidArgument(format!("Invalid level {}", level))
-            })?;
-
-            let downsample = level_data.level.downsample;
-            let lx = x as f64 / downsample;
-            let ly = y as f64 / downsample;
-            let mut output = RgbaImage::new(w, h);
-            let mut tiles = level_data.grid.tiles_in_region(lx, ly, w as f64, h as f64);
-            tiles.reverse();
-            for (col, row, entry) in tiles {
-                let decoded = self.decode_tile_rgb(
-                    &entry.tile,
-                    filter_level_idx,
-                    level,
-                    level_data.level.image_format,
-                    level_data.level.image_width as u32,
-                    level_data.level.image_height as u32,
-                )?;
-                let tile_origin_x = col as f64 * level_data.grid.tile_advance_x + entry.offset_x;
-                let tile_origin_y = row as f64 * level_data.grid.tile_advance_y + entry.offset_y;
-                cairo_blit_rgb_rgba(
-                    &decoded,
-                    cairo_channels,
-                    entry.tile.src_x,
-                    entry.tile.src_y,
-                    entry.w,
-                    entry.h,
-                    &mut output,
-                    tile_origin_x - lx,
-                    tile_origin_y - ly,
-                )?;
-            }
-            decode::compositor::unpremultiply_rgba(&mut output);
-            return Ok(output);
+        if let Some((filter_level_idx, planes)) = self.same_filter_level_cairo_channels(channels) {
+            return self.read_planes(filter_level_idx, planes, x, y, level, w, h);
         }
 
         let mut output = RgbaImage::new(w, h);
@@ -1494,6 +1465,61 @@ impl SlideBackend for MiraxSlide {
 }
 
 impl MiraxSlide {
+    /// Composite planes of the decoded tiles of one filter level.
+    #[allow(clippy::too_many_arguments)]
+    fn read_planes(
+        &self,
+        filter_level_idx: usize,
+        cairo_channels: [Option<u32>; 4],
+        x: i64,
+        y: i64,
+        level: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<RgbaImage> {
+        let levels = self
+            .filter_level_grids
+            .get(filter_level_idx)
+            .ok_or_else(|| {
+                OpenSlideError::Format(format!("Filter level {filter_level_idx} not found"))
+            })?;
+        let level_data = levels
+            .get(level as usize)
+            .ok_or_else(|| OpenSlideError::InvalidArgument(format!("Invalid level {}", level)))?;
+
+        let downsample = level_data.level.downsample;
+        let lx = x as f64 / downsample;
+        let ly = y as f64 / downsample;
+        let mut output = RgbaImage::new(w, h);
+        let mut tiles = level_data.grid.tiles_in_region(lx, ly, w as f64, h as f64);
+        tiles.reverse();
+        for (col, row, entry) in tiles {
+            let decoded = self.decode_tile_rgb(
+                &entry.tile,
+                filter_level_idx,
+                level,
+                level_data.level.image_format,
+                level_data.level.image_width as u32,
+                level_data.level.image_height as u32,
+            )?;
+            let tile_origin_x = col as f64 * level_data.grid.tile_advance_x + entry.offset_x;
+            let tile_origin_y = row as f64 * level_data.grid.tile_advance_y + entry.offset_y;
+            cairo_blit_rgb_rgba(
+                &decoded,
+                cairo_channels,
+                entry.tile.src_x,
+                entry.tile.src_y,
+                entry.w,
+                entry.h,
+                &mut output,
+                tile_origin_x - lx,
+                tile_origin_y - ly,
+            )?;
+        }
+        decode::compositor::unpremultiply_rgba(&mut output);
+        Ok(output)
+    }
+
     /// The channel indices that composite to a true-colour RGB image.
     ///
     /// A channel's index is its position in the filter hierarchy, and its
@@ -2247,6 +2273,64 @@ mod tests {
         std::fs::remove_dir_all(path.with_extension("")).unwrap();
         std::fs::remove_file(path).unwrap();
         slide
+    }
+
+    /// The default read gives the colours of the tile, whatever the channels are.
+    #[test]
+    fn default_read_has_the_colours_of_the_tile() {
+        let rgb = [200, 100, 50];
+        let mut png = one_pixel_png_rgb(rgb);
+        png.resize(ONE_PIXEL_JPEG.len(), 0);
+        let argb = u32::from_be_bytes([255, rgb[0], rgb[1], rgb[2]]);
+
+        // No filters; one filter for all colours, as in an exported slide; and
+        // one fluorescence filter, which has one of the colours.
+        for (name, filter, channels) in [
+            ("none", None, 3),
+            ("brightfield", Some("SLIDE_TYPE_BRIGHTFIELD"), 3),
+            ("fluorescence", Some("SLIDE_TYPE_FLUORESCENCE"), 1),
+        ] {
+            let path = write_slide(name, (1, 1), 1, 1, None, [&[0], &[0]]);
+            let dir = path.with_extension("");
+            std::fs::write(dir.join("Data0000.dat"), &png).unwrap();
+            let ini = std::fs::read_to_string(dir.join("Slidedat.ini")).unwrap();
+            let mut ini = ini.replace("IMAGE_FORMAT=JPEG", "IMAGE_FORMAT=PNG");
+            if let Some(slide_type) = filter {
+                ini = ini
+                    .replace(
+                        "[GENERAL]\n",
+                        &format!("[GENERAL]\nSLIDE_TYPE={slide_type}\n"),
+                    )
+                    .replace("HIER_COUNT=1\n", "HIER_COUNT=2\n")
+                    .replace(
+                        "[DATAFILE]\n",
+                        "HIER_1_NAME=Slide filter level\nHIER_1_COUNT=1\n\
+                         HIER_1_VAL_0=FilterLevel_0\nHIER_1_VAL_0_SECTION=F0\n\
+                         [F0]\nFILTER_NAME=default\nSTORING_CHANNEL_NUMBER=0\n\
+                         DATA_IN_THIS_FILTER_LEVEL=FilterLevel_0\n[DATAFILE]\n",
+                    );
+            }
+            std::fs::write(dir.join("Slidedat.ini"), ini).unwrap();
+            let slide = crate::OpenSlide::open(&path).unwrap();
+            assert_eq!(slide.channel_count(), channels, "{name}");
+            assert_eq!(
+                slide.read_region_argb(0, 0, 0, 1, 1).unwrap(),
+                [argb],
+                "{name}"
+            );
+            let mut buffer = [0; 1];
+            slide
+                .read_region_argb_into(&mut buffer, 0, 0, 0, 1, 1)
+                .unwrap();
+            crate::openslide_read_region(&slide, &mut buffer, 0, 0, 0, 1, 1).unwrap();
+            assert_eq!(buffer, [argb], "{name}");
+            if channels == 3 {
+                let natural = slide.natural_rgb_channels();
+                let image = slide.read_region_rgba(natural, 0, 0, 0, 1, 1).unwrap();
+                assert_eq!(image.data[..3], rgb, "{name}");
+            }
+            open_and_remove(path).unwrap();
+        }
     }
 
     /// OPENSLIDE-B012: an image at the edge can be outside of the position map.

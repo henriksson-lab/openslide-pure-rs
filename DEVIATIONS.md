@@ -150,6 +150,10 @@ thing to get wrong: a reader that treats the slot as an RGB plane index names
 every channel after the wrong dye, and returns an all-zero array for channel 0
 of a two-channel filter level.
 
+Reads without a choice of channels (`read_region_argb`, `openslide_read_region`)
+give the colours of the tile, as in the C driver. An exported slide has a single
+filter of the type `SLIDE_TYPE_BRIGHTFIELD`, which stands for all three colours.
+
 Note also that `IMAGE_FORMAT` does **not** determine the component order. The
 scanner emits `JPEG_RGB` for tiles encoded exactly like `JPEG` ones, and selects
 the 4:4:4 encoder while still writing `JPEG`. The tile's own bitstream decides.
@@ -189,7 +193,7 @@ Only slides with both tables are affected.
 - Upstream: libjpeg, OpenJPEG and cairo
 - Here: pure Rust JPEG, JPEG 2000 and compositing
 
-Pixels differ slightly through rounding and the blending of edges with low alpha. A region that starts between two pixels of a level is interpolated with weights in steps of 1/128 pixel; cairo rounds differently, which changes a channel by at most 3. JPEG tiles with subsampled chroma (4:2:0 or 4:2:2) differ more, as the chroma is not interpolated across the borders of 16-pixel blocks: by at most 51 in a channel in the test slides, mostly at the columns next to such borders. Other JPEG and JPEG 2000 tiles differ by at most 4. In the measurements in `README.md` the mean absolute difference per channel was below 1.0 for each test slide.
+Pixels differ slightly through rounding and the blending of edges with low alpha. A region that starts between two pixels of a level is interpolated with weights in steps of 1/128 pixel; cairo rounds differently, which changes a channel by at most 3. Chroma of JPEG tiles is enlarged with the filter of libjpeg, and the decoded samples differ by at most 1, which the conversion to RGB makes up to 3. Together, pixels of the test slides differ by at most 5 in a channel. In the measurements in `README.md` the mean absolute difference per channel was below 1.0 for each test slide.
 
 ### OPENSLIDE-D013: Single channels can be read
 - Reason: api
@@ -227,4 +231,12 @@ Pixels differ slightly through rounding and the blending of edges with low alpha
 - Upstream: a property `dicom.<keyword>` for every attribute, named by the dictionary of libdicom
 - Here: only for attributes whose keyword is known to the port, which has no full DICOM dictionary
 
-The attributes that the port itself uses, and many common ones, are exported with the same names and values. In the test slides 56 keywords are missing, e.g. `PatientID`, `CodeMeaning` and `ImplementationClassUID`; as many of them are repeated in sequences, this is 33 to 123 properties for each slide. The port also exports `PerFrameFunctionalGroupsSequence`, which OpenSlide leaves out.
+The attributes that the port itself uses, and many common ones, are exported with the same names and values. In the test slides 56 keywords are missing, e.g. `PatientID`, `CodeMeaning` and `ImplementationClassUID`; as many of them are repeated in sequences, this is 33 to 123 properties for each slide.
+
+### OPENSLIDE-D019: Tile size properties differ, and some slides have more properties
+- Reason: feature
+- Output: content
+- Upstream: `openslide.level[N].tile-width` and `tile-height` of NDPI and VMS levels give the area between JPEG restart markers, if there are any; no such properties for Leica, Trestle, Ventana and stitched Mirax slides
+- Here: NDPI and VMS levels give the size of the whole JPEG image; the other slides have these properties too
+
+The port also has `openslide.comment` for Philips, `zeiss.FileGuid` and `zeiss.PrimaryFileGuid` for CZI, and `ventana.SlideAnnotation`. Apart from this, DICOM (D018), the Ventana regions (see `UPSTREAM_BUGS.md`) and the bounds of a Mirax slide saved at 1:16 (they follow from D009), the names and values of all properties, the quickhash included, are those of OpenSlide in the test slides.

@@ -81,7 +81,6 @@
 //! # Horizontal vertical downsampling/chroma quartering.
 //!
 //! Carry out a vertical filter in the first pass, then a horizontal filter in the second pass.
-#![allow(unreachable_code)]
 use zune_core::options::DecoderOptions;
 
 use crate::components::UpSampler;
@@ -89,11 +88,6 @@ use crate::components::UpSampler;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[cfg(feature = "x86")]
 mod avx2;
-#[cfg(target_arch = "aarch64")]
-#[cfg(feature = "neon")]
-mod neon;
-#[cfg(feature = "portable_simd")]
-mod portable_simd;
 mod scalar;
 
 // choose the best possible implementation for this platform
@@ -102,22 +96,12 @@ pub fn choose_horizontal_samp_function(options: &DecoderOptions) -> UpSampler {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[cfg(feature = "x86")]
     if options.use_avx2() {
-        return |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
+        return |input, above, below, scratch, top, bottom| {
             // SAFETY: `options.use_avx2()` only returns true if avx2 is supported.
-            unsafe { avx2::upsample_horizontal_avx2(a, b, c, d, e) }
+            unsafe { avx2::upsample_horizontal_avx2(input, above, below, scratch, top, bottom) }
         };
     }
-    #[cfg(target_arch = "aarch64")]
-    #[cfg(feature = "neon")]
-    if options.use_neon() {
-        return |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
-            // SAFETY: `options.use_neon()` only returns true if neon is supported.
-            unsafe { neon::upsample_horizontal_neon(a, b, c, d, e) }
-        };
-    }
-    #[cfg(feature = "portable_simd")]
-    return portable_simd::upsample_horizontal_simd;
-    return scalar::upsample_horizontal;
+    scalar::upsample_horizontal
 }
 
 #[allow(unused_variables)]
@@ -125,22 +109,12 @@ pub fn choose_hv_samp_function(options: &DecoderOptions) -> UpSampler {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[cfg(feature = "x86")]
     if options.use_avx2() {
-        return |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
+        return |input, above, below, scratch, top, bottom| {
             // SAFETY: `options.use_avx2()` only returns true if avx2 is supported.
-            unsafe { avx2::upsample_hv_avx2(a, b, c, d, e) }
+            unsafe { avx2::upsample_hv_avx2(input, above, below, scratch, top, bottom) }
         };
     }
-    #[cfg(target_arch = "aarch64")]
-    #[cfg(feature = "neon")]
-    if options.use_neon() {
-        return |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
-            // SAFETY: `options.use_neon()` only returns true if neon is supported.
-            unsafe { neon::upsample_hv_neon(a, b, c, d, e) }
-        };
-    }
-    #[cfg(feature = "portable_simd")]
-    return portable_simd::upsample_hv_simd;
-    return scalar::upsample_hv;
+    scalar::upsample_hv
 }
 
 #[allow(unused_variables)]
@@ -148,28 +122,18 @@ pub fn choose_v_samp_function(options: &DecoderOptions) -> UpSampler {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[cfg(feature = "x86")]
     if options.use_avx2() {
-        return |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
+        return |input, above, below, scratch, top, bottom| {
             // SAFETY: `options.use_avx2()` only returns true if avx2 is supported.
-            unsafe { avx2::upsample_vertical_avx2(a, b, c, d, e) }
+            unsafe { avx2::upsample_vertical_avx2(input, above, below, scratch, top, bottom) }
         };
     }
-    #[cfg(target_arch = "aarch64")]
-    #[cfg(feature = "neon")]
-    if options.use_neon() {
-        return |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
-            // SAFETY: `options.use_neon()` only returns true if neon is supported.
-            unsafe { neon::upsample_vertical_neon(a, b, c, d, e) }
-        };
-    }
-    #[cfg(feature = "portable_simd")]
-    return portable_simd::upsample_vertical_simd;
-    return scalar::upsample_vertical;
+    scalar::upsample_vertical
 }
 
 /// Upsample nothing
 pub fn upsample_no_op(
-    _input: &[i16], _in_ref: &[i16], _in_near: &[i16], _scratch_space: &mut [i16],
-    _output: &mut [i16],
+    _input: &[i16], _above: &[i16], _below: &[i16], _scratch_space: &mut [i16],
+    _top: &mut [i16], _bottom: &mut [i16],
 ) {
 }
 
@@ -177,236 +141,70 @@ pub fn generic_sampler() -> UpSampler {
     scalar::upsample_generic
 }
 
-pub(crate) fn upsample_horizontal_by_segments(
-    input: &[i16], output: &mut [i16], segment_width: usize,
-) {
-    if input.len() <= segment_width {
-        scalar::upsample_horizontal(input, &[], &[], &mut [], output);
-        return;
-    }
-
-    for (input, output) in input
-        .chunks_exact(segment_width)
-        .zip(output.chunks_exact_mut(segment_width * 2))
-    {
-        scalar::upsample_horizontal(input, &[], &[], &mut [], output);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn horizontal_segmented_upsample_resets_each_segment_boundary() {
-        let input = [10, 20, 30, 40, 50, 60];
-        let mut output = [0; 12];
-
-        upsample_horizontal_by_segments(&input, &mut output, 3);
-
-        assert_eq!(output, [10, 13, 18, 23, 28, 30, 40, 43, 48, 53, 58, 60]);
-    }
-
-    #[test]
-    fn horizontal_segmented_upsample_does_not_blend_across_mcu_boundary() {
-        let input = [10, 10, 10, 10, 200, 200, 200, 200];
-        let mut segmented = [0; 16];
-        let mut unsegmented = [0; 16];
-
-        upsample_horizontal_by_segments(&input, &mut segmented, 4);
-        scalar::upsample_horizontal(&input, &[], &[], &mut [], &mut unsegmented);
-
-        assert_eq!(
-            segmented,
-            [10, 10, 10, 10, 10, 10, 10, 10, 200, 200, 200, 200, 200, 200, 200, 200]
-        );
-        assert_ne!(segmented[7], unsegmented[7]);
-        assert_ne!(segmented[8], unsegmented[8]);
+    /// `h2v1_fancy_upsample`, `h1v2_fancy_upsample` and `h2v2_fancy_upsample` of
+    /// libjpeg-turbo, one sample at a time.
+    fn reference(input: &[i32], further: &[i32], x: usize, top: bool, h: bool, v: bool) -> i32 {
+        let sum = |x: usize| if v { 3 * input[x] + further[x] } else { input[x] };
+        if !h {
+            return (sum(x) + if top { 1 } else { 2 }) >> 2;
+        }
+        let near = x / 2;
+        let other = if x % 2 == 0 { near.checked_sub(1) } else { Some(near + 1) };
+        let other = other.filter(|x| *x < input.len()).unwrap_or(near);
+        let total = 3 * sum(near) + sum(other);
+        match (v, x % 2) {
+            (true, 0) => (total + 8) >> 4,
+            (true, _) => (total + 7) >> 4,
+            (false, 0) => (total + 1) >> 2,
+            (false, _) => (total + 2) >> 2
+        }
     }
 
     #[test]
-    fn horizontal_segmented_upsample_uses_scalar_for_single_segment_row() {
-        let input = [3, 11, 19, 27];
-        let mut segmented = [0; 8];
-        let mut scalar = [0; 8];
-
-        upsample_horizontal_by_segments(&input, &mut segmented, input.len());
-        super::scalar::upsample_horizontal(&input, &[], &[], &mut [], &mut scalar);
-
-        assert_eq!(segmented, scalar);
-    }
-
-    #[cfg(feature = "portable_simd")]
-    mod portable_simd_impl {
-        use super::*;
-
-        #[test]
-        fn portable_simd_vertical() {
-            _test_vertical(portable_simd::upsample_vertical_simd)
-        }
-
-        #[test]
-        fn portable_simd_horizontal() {
-            _test_horizontal(portable_simd::upsample_horizontal_simd)
-        }
-
-        #[test]
-        fn portable_simd_hv() {
-            _test_hv(portable_simd::upsample_hv_simd)
+    fn samplers_match_libjpeg_for_all_widths() {
+        let options = DecoderOptions::default();
+        let value = |seed: usize| ((seed * 7919 + seed * seed * 31) % 256) as i16;
+        for width in 3..70 {
+            let rows: Vec<Vec<i16>> =
+                (0..3).map(|row| (0..width).map(|x| value(x + row * 100)).collect()).collect();
+            let wide: Vec<Vec<i32>> =
+                rows.iter().map(|row| row.iter().map(|x| i32::from(*x)).collect()).collect();
+            for (sampler, h, v) in [
+                (choose_horizontal_samp_function(&options), true, false),
+                (choose_v_samp_function(&options), false, true),
+                (choose_hv_samp_function(&options), true, true)
+            ] {
+                let out_width = width * (1 + usize::from(h));
+                let mut scratch = vec![0; width];
+                let mut top = vec![0; out_width];
+                let mut bottom = vec![0; if v { out_width } else { 0 }];
+                sampler(&rows[1], &rows[0], &rows[2], &mut scratch, &mut top, &mut bottom);
+                for (output, further, is_top) in [(&top, 0, true), (&bottom, 2, false)] {
+                    for (x, sample) in output.iter().enumerate() {
+                        let expected = reference(&wide[1], &wide[further], x, is_top, h, v);
+                        assert_eq!(i32::from(*sample), expected, "width {width}, {h} {v}, {x}");
+                    }
+                }
+            }
         }
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    #[cfg(feature = "x86")]
-    #[cfg(target_feature = "avx2")]
-    mod avx2_impl {
-        use super::*;
-
-        #[test]
-        fn avx2_vertical() {
-            _test_vertical(
-                |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
-                    // SAFETY: Test guarded behind `target_feature`
-                    unsafe { avx2::upsample_vertical_avx2(a, b, c, d, e) }
-                },
-            )
-        }
-
-        #[test]
-        fn avx2_horizontal() {
-            _test_horizontal(
-                |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
-                    // SAFETY: Test guarded behind `target_feature`
-                    unsafe { avx2::upsample_horizontal_avx2(a, b, c, d, e) }
-                },
-            )
-        }
-
-        #[test]
-        fn avx2_hv() {
-            _test_hv(
-                |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
-                    // SAFETY: Test guarded behind `target_feature`
-                    unsafe { avx2::upsample_hv_avx2(a, b, c, d, e) }
-                },
-            )
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[cfg(feature = "neon")]
-    #[cfg(target_feature = "neon")]
-    mod neon_impl {
-        use super::*;
-
-        #[test]
-        fn neon_vertical() {
-            _test_vertical(
-                |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
-                    // SAFETY: Test guarded behind `target_feature`
-                    unsafe { neon::upsample_vertical_neon(a, b, c, d, e) }
-                },
-            );
-        }
-
-        #[test]
-        fn neon_horizontal() {
-            _test_horizontal(
-                |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
-                    // SAFETY: Test guarded behind `target_feature`
-                    unsafe { neon::upsample_horizontal_neon(a, b, c, d, e) }
-                },
-            );
-        }
-
-        #[test]
-        fn neon_hv() {
-            _test_hv(
-                |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
-                    // SAFETY: Test guarded behind `target_feature`
-                    unsafe { neon::upsample_hv_neon(a, b, c, d, e) }
-                },
-            );
-        }
-    }
-
-    fn _test_vertical(upsampler: UpSampler) {
-        let width = 1024;
-        let input: Vec<i16> = (0..width).map(|x| ((x + 10) % 256) as i16).collect();
-        let in_near: Vec<i16> = (0..width).map(|x| ((x + 20) % 256) as i16).collect();
-        let in_far: Vec<i16> = (0..width).map(|x| ((x + 30) % 256) as i16).collect();
-        let mut scratch = vec![0i16; width];
-
-        let mut output_scalar = vec![0i16; width * 2];
-        let mut output_fast = vec![0i16; width * 2];
-
-        scalar::upsample_vertical(&input, &in_near, &in_far, &mut scratch, &mut output_scalar);
-        upsampler(&input, &in_near, &in_far, &mut scratch, &mut output_fast);
-
-        assert_eq!(output_scalar, output_fast);
-    }
-
-    fn _test_horizontal(upsampler: UpSampler) {
-        _test_horizontal_even_width(upsampler);
-        _test_horizontal_odd_width(upsampler);
-    }
-
-    fn _test_horizontal_even_width(upsampler: UpSampler) {
-        let width = 1024;
-        let input: Vec<i16> = (0..width).map(|x| ((x + 10) % 256) as i16).collect();
-
-        let mut scratch = vec![0i16; width];
-
-        let mut output_scalar = vec![0i16; width * 2];
-        let mut output_fast = vec![0i16; width * 2];
-
-        scalar::upsample_horizontal(&input, &[], &[], &mut scratch, &mut output_scalar);
-        upsampler(&input, &[], &[], &mut scratch, &mut output_fast);
-
-        assert_eq!(output_scalar, output_fast);
-    }
-
-    fn _test_horizontal_odd_width(upsampler: UpSampler) {
-        let width = 33;
-        let input: Vec<i16> = (0..width).map(|x| ((x + 10) % 256) as i16).collect();
-        let mut scratch = vec![0i16; width];
-        let mut output_scalar = vec![0i16; width * 2];
-        let mut output_fast = vec![0i16; width * 2];
-
-        scalar::upsample_horizontal(&input, &[], &[], &mut scratch, &mut output_scalar);
-        upsampler(&input, &[], &[], &mut scratch, &mut output_fast);
-
-        assert_eq!(output_scalar, output_fast);
-    }
-
-    fn _test_hv(upsampler: UpSampler) {
-        let width = 512;
-        let input: Vec<i16> = (0..width).map(|x| ((x + 10) % 256) as i16).collect();
-        let in_near: Vec<i16> = (0..width).map(|x| ((x + 20) % 256) as i16).collect();
-        let in_far: Vec<i16> = (0..width).map(|x| ((x + 30) % 256) as i16).collect();
-
-        // Output len is width * 4 for HV (vertical * 2, then horizontal * 2 for each row)
-        // scratch is width * 2
-        let mut scratch_scalar = vec![0i16; width * 2];
-        let mut scratch_fast = vec![0i16; width * 2];
-        let mut output_scalar = vec![0i16; width * 4];
-        let mut output_fast = vec![0i16; width * 4];
-
-        scalar::upsample_hv(
-            &input,
-            &in_near,
-            &in_far,
-            &mut scratch_scalar,
-            &mut output_scalar,
+    #[test]
+    fn one_or_two_samples_are_repeated() {
+        let options = DecoderOptions::default();
+        let mut scratch = [0; 2];
+        let (mut top, mut bottom) = ([0; 4], [0; 4]);
+        choose_hv_samp_function(&options)(
+            &[10, 200], &[0, 0], &[255, 255], &mut scratch, &mut top, &mut bottom,
         );
-        upsampler(
-            &input,
-            &in_near,
-            &in_far,
-            &mut scratch_fast,
-            &mut output_fast,
+        assert_eq!((top, bottom), ([10, 10, 200, 200], [10, 10, 200, 200]));
+        choose_horizontal_samp_function(&options)(
+            &[10], &[], &[], &mut [], &mut top[..2], &mut [],
         );
-
-        assert_eq!(output_scalar, output_fast);
+        assert_eq!(top[..2], [10, 10]);
     }
 }

@@ -20,52 +20,22 @@ use crate::color_convert::ycbcr_to_grayscale;
 use crate::components::{Components, SampleRatios, UpSampler};
 use crate::decoder::{ColorConvert16Ptr, MAX_COMPONENTS};
 use crate::errors::DecodeErrors;
-use crate::upsampler::upsample_horizontal_by_segments;
 
-fn horizontal_upsample_segment_width(horizontal_sample: usize) -> usize {
-    horizontal_sample * 8
-}
-
-fn upsample_hv_mcu_segments(
-    up_sampler: UpSampler, horizontal_sample: usize, input: &[i16], in_near: &[i16],
-    in_far: &[i16], scratch_space: &mut [i16], output: &mut [i16],
+/// Upsample one row to two, without the padding at the right.
+fn upsample_to_two_rows(
+    up_sampler: UpSampler, width: usize, input: &[i16], above: &[i16], below: &[i16],
+    scratch_space: &mut [i16], output: &mut [i16],
 ) {
-    let segment_width = horizontal_upsample_segment_width(horizontal_sample);
-    let output_row_width = input.len() * 2;
-
-    if input.len() <= segment_width {
-        up_sampler(input, in_near, in_far, scratch_space, output);
-        return;
-    }
-
-    let vertical = &mut scratch_space[..output_row_width];
-    let (vertical_top, vertical_bottom) = vertical.split_at_mut(input.len());
-    for (((current, near), far), (top, bottom)) in input
-        .iter()
-        .zip(in_near)
-        .zip(in_far)
-        .zip(vertical_top.iter_mut().zip(vertical_bottom.iter_mut()))
-    {
-        *top = ((3 * *current + 2) + *near) >> 2;
-        *bottom = ((3 * *current + 2) + *far) >> 2;
-    }
-
-    let (output_top, output_bottom) = output.split_at_mut(output_row_width);
-    upsample_horizontal_by_segments(vertical_top, output_top, segment_width);
-    upsample_horizontal_by_segments(vertical_bottom, output_bottom, segment_width);
-}
-
-fn upsample_horizontal_mcu_segments(
-    up_sampler: UpSampler, horizontal_sample: usize, input: &[i16], output: &mut [i16],
-) {
-    let segment_width = horizontal_upsample_segment_width(horizontal_sample);
-
-    if input.len() <= segment_width {
-        up_sampler(input, &[], &[], &mut [], output);
-        return;
-    }
-
-    upsample_horizontal_by_segments(input, output, segment_width);
+    let (top, bottom) = output.split_at_mut(output.len() / 2);
+    let out_width = width * (top.len() / input.len());
+    up_sampler(
+        &input[..width],
+        &above[..width],
+        &below[..width],
+        scratch_space,
+        &mut top[..out_width],
+        &mut bottom[..out_width],
+    );
 }
 
 /// fast 0..255 * 0..255 => 0..255 rounded multiplication
@@ -425,8 +395,11 @@ fn color_convert_ycbcr(
 }
 pub(crate) fn upsample(
     component: &mut Components, mcu_height: usize, i: usize, upsampler_scratch_space: &mut [i16],
-    has_vertical_sample: bool,
+    has_vertical_sample: bool, (width, height): (usize, usize),
 ) -> Result<(), DecodeErrors> {
+    // Samples of the component inside of the image; the rest is padding, which
+    // libjpeg does not use.
+    let width = width.min(component.width_stride);
     match component.sample_ratio {
         SampleRatios::V | SampleRatios::HV => {
             /*
@@ -455,8 +428,6 @@ pub(crate) fn upsample(
             let mut dest_start = 0;
             let stride_bytes_written = component.width_stride * component.sample_ratio.sample();
             let up_sampler = component.up_sampler;
-            let horizontal_sample = component.horizontal_sample;
-            let sample_ratio = component.sample_ratio;
 
             if i > 0 {
                 // Handle the last MCU of the previous row
@@ -471,19 +442,15 @@ pub(crate) fn upsample(
                 let row = &component.row[..];
                 let row_up = &component.row_up[..];
                 let row_down = &component.raw_coeff[0..stride];
-                if sample_ratio == SampleRatios::HV {
-                    upsample_hv_mcu_segments(
-                        up_sampler,
-                        horizontal_sample,
-                        row,
-                        row_up,
-                        row_down,
-                        upsampler_scratch_space,
-                        dest,
-                    );
-                } else {
-                    up_sampler(row, row_up, row_down, upsampler_scratch_space, dest);
-                }
+                upsample_to_two_rows(
+                    up_sampler,
+                    width,
+                    row,
+                    row_up,
+                    row_down,
+                    upsampler_scratch_space,
+                    dest,
+                );
             }
 
             // we have the Y component width stride.
@@ -557,20 +524,20 @@ pub(crate) fn upsample(
                 }
 
                 if upsample {
-                    // upsample
-                    if sample_ratio == SampleRatios::HV {
-                        upsample_hv_mcu_segments(
-                            up_sampler,
-                            horizontal_sample,
-                            curr_row,
-                            row_up,
-                            row_down,
-                            upsampler_scratch_space,
-                            dest,
-                        );
-                    } else {
-                        up_sampler(curr_row, row_up, row_down, upsampler_scratch_space, dest);
+                    let image_row = i * stop_offset + pos;
+                    if image_row + 1 == height {
+                        // the row below is padding
+                        row_down = curr_row;
                     }
+                    upsample_to_two_rows(
+                        up_sampler,
+                        width,
+                        curr_row,
+                        row_up,
+                        row_down,
+                        upsampler_scratch_space,
+                        dest,
+                    );
                 }
             }
         }
@@ -583,7 +550,6 @@ pub(crate) fn upsample(
                 .resize(component.raw_coeff.len() * 2, 0);
 
             let up_sampler = component.up_sampler;
-            let horizontal_sample = component.horizontal_sample;
             let raw_coeff = &component.raw_coeff;
             let dest_coeff = &mut component.upsample_dest;
 
@@ -620,11 +586,13 @@ pub(crate) fn upsample(
             {
                 // upsample using the fn pointer, should only be H, so no need for
                 // row up and row down
-                upsample_horizontal_mcu_segments(
-                    up_sampler,
-                    horizontal_sample,
-                    single_row,
-                    output_stride,
+                up_sampler(
+                    &single_row[..width],
+                    &[],
+                    &[],
+                    &mut [],
+                    &mut output_stride[..2 * width],
+                    &mut [],
                 );
             }
         }
@@ -646,7 +614,7 @@ pub(crate) fn upsample(
                 .zip(dest_coeff.chunks_exact_mut(component.width_stride * h * v))
             {
                 for row in output_stride.chunks_exact_mut(component.width_stride * h) {
-                    (component.up_sampler)(single_row, &[], &[], &mut [], row);
+                    (component.up_sampler)(single_row, &[], &[], &mut [], row, &mut []);
                 }
             }
         }
@@ -657,142 +625,99 @@ pub(crate) fn upsample(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::upsampler::choose_hv_samp_function;
+    use zune_core::bytestream::ZCursor;
+    use zune_core::colorspace::ColorSpace;
     use zune_core::options::DecoderOptions;
 
-    fn sentinel_upsampler(
-        _input: &[i16], _in_near: &[i16], _in_far: &[i16], _scratch_space: &mut [i16],
-        output: &mut [i16],
-    ) {
-        output.fill(777);
-    }
+    use crate::JpegDecoder;
 
-    fn segmented_horizontal_expected(input: &[i16], segment_width: usize) -> Vec<i16> {
-        let mut output = vec![0; input.len() * 2];
-        upsample_horizontal_by_segments(input, &mut output, segment_width);
-        output
-    }
+    // Images of 18x18 pixels and their Cb samples as libjpeg-turbo decodes them.
+    // They have two MCUs in the directions with less chroma, mostly padding.
+    const H2V2_JPEG: &str = "\
+        ffd8ffe000104a46494600010100000100010000ffdb004300140e0f120f0d14121012171514181e32211e1c\
+        1c1e3d2c2e243249404c4b47404645505a736250556d5645466488656d777b8182814e608d978c7d96737e81\
+        7cffdb0043011417171e1a1e3b21213b7c5346537c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c\
+        7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7cffc000110800120012030122000211010311\
+        01ffc4001800010101010100000000000000000000000002050304ffc4002610000103010607010000000000\
+        0000000000020301041214051121313241445153617181ffc400170100030100000000000000000000000000\
+        03000106ffc400251100020101050900000000000000000000010200037104111213142133344152536191ff\
+        da000c03010002110311003f00d0aac46c2d2db51690ade7b19b5d5710e5dd3aa15bc9e361c71b6d59eb1ce4\
+        a69087d1366735047a6814953b81eb03a2e950b900fac64dc59f2402ae0bf609b79f21f91cebdb2fa573e1c3\
+        07e2fd0097be5dad108dc6ab689be0033b19ffd9\
+        ";
+    const H2V2_CB: &str = "\
+        76736d6e78849599918068585458678eceee716d6768717f909690826b5e5b617092c7e166625a5b65748790\
+        8f8572696972839ab8c769645b5a626f838d8d86766f717a8c99a2a67c7568646771838c8c857770727b8c8f\
+        847f9a928177757b898f8e86766e6e758484756dc5baa4958c8c959793887468646874787472e0d4bba89c98\
+        9fa09c8f7a6c64656e777f84eddfc4b0a39fa7a9a79b87776d6b728096a1e6d8bda99e9ea9b0b2a997887c79\
+        7d899ba4cbbea4948d93a6b3bcb9aa9d918c8f908e8db4a890827e89a1b4c1c1b4a69992938a786fa2968073\
+        72809cb2c2c3b5a5948b88785a4c9c907a6e6d7c99b0c0bfaf9c877973634b3ea1967e72707d99adbbb7a38b\
+        715f554d4946a39a887c78829aadbcb69b7e5d4943404243a09c968e858a9db0c3bb9a754d3a3c3b38369e9d\
+        9d968c8e9fb1c7be9970453239393330\
+        ";
+    const H2V1_JPEG: &str = "\
+        ffd8ffe000104a46494600010100000100010000ffdb004300140e0f120f0d14121012171514181e32211e1c\
+        1c1e3d2c2e243249404c4b47404645505a736250556d5645466488656d777b8182814e608d978c7d96737e81\
+        7cffdb0043011417171e1a1e3b21213b7c5346537c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c\
+        7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7cffc000110800120012030121000211010311\
+        01ffc4001800010003010000000000000000000000000005020304ffc4002610000103010607010000000000\
+        0000000002000301041214051121313241445153617181ffc400190101000203000000000000000000000000\
+        040005020306ffc400271100010301040b000000000000000000000200010311410471121314152122313334\
+        515291ffda000c03010002110311003f0090aac46c18b6d45a02de7b28daeab8872ee3a816f2b170266a135b\
+        5f88802253d1df932e3b8b3e484561b4a5f54ad10f9461c71b6cb3d639cab3400f84d99cc96a9a4ce04e7629\
+        25da21ab8befb52e07ed1576be48bc6afd2b9f16183f17ea55efb72c5924bad2e2ca7d173ca2ffd9\
+        ";
+    const H2V1_CB: &str = "\
+        8580746859607d96ad9e6943293971a6d9f2847f73695d668199aea173523d4c7eadd8ee7e786d645f698398\
+        a79e7a63556289abc7d6726c605a5b667c8b928c766a656f86979fa46f685a565d68787e7b756c6a6d727979\
+        7471817968657079827f706a6b717b7b7067605ca49b878491989b90776f7782908b74696b6cc0b6a29facb2\
+        b0a082798492a19a7b727f85e1e0dcd8d1c9bfb4a79a8c7f726961739db2d0cecbc7c2bdb7b0a9a094897e74\
+        6c7794a3b6b4b1aeaaa9aaaaaaa7a2998e83797a848aa09d989493959ca3abafada7998d7f76716e96928a85\
+        8185909cabb3b3ac9b8b796a5d56999488807b7e8998a9b2b3a9937e67574b46a59e8e837a7c8695a7afaea0\
+        866c50423e3daea695887c7c8694a5adaa9a7d5f4134383a9e9e9c978b8e9fb2c6be99704532393a35339e9e\
+        9c978b8e9fb2c6be99704532393a3533\
+        ";
+    const H1V2_JPEG: &str = "\
+        ffd8ffe000104a46494600010100000100010000ffdb004300140e0f120f0d14121012171514181e32211e1c\
+        1c1e3d2c2e243249404c4b47404645505a736250556d5645466488656d777b8182814e608d978c7d96737e81\
+        7cffdb0043011417171e1a1e3b21213b7c5346537c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c\
+        7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7cffc000110800120012030112000211010311\
+        01ffc4001800000301010000000000000000000000000002050403ffc4002610000103010607010000000000\
+        0000000002000301041214051121313241445153617181ffc400190100020301000000000000000000000000\
+        030002050104ffc4002511000103000905000000000000000000000100030211120521334171910414425152\
+        53ffda000c03010002110311003f00a15588d8316da8b405bcf6505871c6db2cf58e728c5a6848504d3a20bd\
+        c770dc281a95b2baae21cbb8ea05bcacad003e13667324279b0dceb937f9cf64b6d962354c414b7167c909ae\
+        07ed4baf3f43b26bc7d53f4ae7c42e8ef0b6d4c78ae183f17ea156da9888d3c95f42a6505fffd9\
+        ";
+    const H1V2_CB: &str = "\
+        7573695a52607f9acd9d5927255192c0eeee77766d5f56637f99c2985c2f2d548db5e1e1797a75685f678096\
+        ac8c60403e5982a0c7c7787b7a6f64687b8e8f806b5b59647582a6a671787a716564718069707b807e73665d\
+        7f7f78828880736d7580606f8592907c62516e6e8d98a09b8b82858d727c89918c7d6a5d7272a6b3bcb6a69b\
+        9ca294908a837e7a78788484c3cfd8d2c2b6b6bcc4ab876a62718b9ea1a1c8d3dad2c2b8bac1d7b98f6b6272\
+        8fa5a4a4b3bbbfb6a69ea4aecab99f887b7b848b8d8d9fa4a4998985909db9b5ada19282746c6f6f8a8d8879\
+        6b6b7c8da2acb7b7a58460494c4c8c8c837265687e93a6adb4b19d7c58413e3ea4a19683757d97aec2b8a58e\
+        78675b564646adaa9f8d8088a2bad1bc9b795f5453554444a5a6a091858aa1b5d2bb966f52423d3d3636a2a4\
+        a093878ba0b3d2ba946b4b3933323030\
+        ";
 
-    #[test]
-    fn hv_mcu_segment_upsample_resets_horizontal_boundary_without_interleaving_rows() {
-        let input: Vec<i16> = (0..16).map(|x| x * 4 + 10).collect();
-        let in_near = input.clone();
-        let in_far: Vec<i16> = input.iter().map(|x| x + 80).collect();
-        let mut scratch = vec![0; 128];
-        let mut output = vec![0; input.len() * 4];
-        let upsampler = choose_hv_samp_function(&DecoderOptions::default());
-
-        upsample_hv_mcu_segments(
-            upsampler,
-            1,
-            &input,
-            &in_near,
-            &in_far,
-            &mut scratch,
-            &mut output,
-        );
-
-        let top_vertical = input.clone();
-        let bottom_vertical: Vec<i16> = input
-            .iter()
-            .zip(&in_far)
-            .map(|(current, far)| ((3 * *current + 2) + *far) >> 2)
-            .collect();
-        let top_expected = segmented_horizontal_expected(&top_vertical, 8);
-        let bottom_expected = segmented_horizontal_expected(&bottom_vertical, 8);
-        let (top, bottom) = output.split_at(input.len() * 2);
-
-        assert_eq!(top, top_expected);
-        assert_eq!(bottom, bottom_expected);
-        assert_eq!(top[16], input[8]);
-        assert_eq!(bottom[16], bottom_vertical[8]);
-    }
-
-    #[test]
-    fn h_mcu_segment_upsample_resets_horizontal_boundary() {
-        let input = [
-            12, 12, 12, 12, 12, 12, 12, 12, 190, 190, 190, 190, 190, 190, 190, 190,
-        ];
-        let mut output = [0; 32];
-
-        upsample_horizontal_mcu_segments(sentinel_upsampler, 1, &input, &mut output);
-
-        assert_eq!(output, segmented_horizontal_expected(&input, 8)[..]);
-        assert_eq!(output[15], 12);
-        assert_eq!(output[16], 190);
-        assert!(!output.contains(&777));
-    }
-
-    #[test]
-    fn h_mcu_segment_upsample_delegates_single_segment_rows() {
-        let input = [1, 2, 3, 4, 5, 6, 7, 8];
-        let mut output = [0; 16];
-
-        upsample_horizontal_mcu_segments(sentinel_upsampler, 1, &input, &mut output);
-
-        assert_eq!(output, [777; 16]);
-    }
-
-    #[test]
-    fn hv_mcu_segment_upsample_keeps_top_and_bottom_rows_separate() {
-        let input: Vec<i16> = [10; 8].into_iter().chain([180; 8]).collect();
-        let in_near: Vec<i16> = input.iter().map(|x| x + 20).collect();
-        let in_far: Vec<i16> = input.iter().map(|x| x + 100).collect();
-        let mut scratch = vec![0; input.len() * 2];
-        let mut output = vec![0; input.len() * 4];
-
-        upsample_hv_mcu_segments(
-            sentinel_upsampler,
-            1,
-            &input,
-            &in_near,
-            &in_far,
-            &mut scratch,
-            &mut output,
-        );
-
-        let top_vertical: Vec<i16> = input
-            .iter()
-            .zip(&in_near)
-            .map(|(current, near)| ((3 * *current + 2) + *near) >> 2)
-            .collect();
-        let bottom_vertical: Vec<i16> = input
-            .iter()
-            .zip(&in_far)
-            .map(|(current, far)| ((3 * *current + 2) + *far) >> 2)
-            .collect();
-        let top_expected = segmented_horizontal_expected(&top_vertical, 8);
-        let bottom_expected = segmented_horizontal_expected(&bottom_vertical, 8);
-        let (top, bottom) = output.split_at(input.len() * 2);
-
-        assert_eq!(top, top_expected);
-        assert_eq!(bottom, bottom_expected);
-        assert_eq!(top[15], top_vertical[7]);
-        assert_eq!(top[16], top_vertical[8]);
-        assert_eq!(bottom[15], bottom_vertical[7]);
-        assert_eq!(bottom[16], bottom_vertical[8]);
-        assert!(!output.contains(&777));
+    fn bytes(hex: &str) -> Vec<u8> {
+        (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
     }
 
     #[test]
-    fn hv_mcu_segment_upsample_delegates_single_segment_rows() {
-        let input = [1, 2, 3, 4, 5, 6, 7, 8];
-        let in_near = [2, 3, 4, 5, 6, 7, 8, 9];
-        let in_far = [3, 4, 5, 6, 7, 8, 9, 10];
-        let mut scratch = [0; 16];
-        let mut output = [0; 32];
-
-        upsample_hv_mcu_segments(
-            sentinel_upsampler,
-            1,
-            &input,
-            &in_near,
-            &in_far,
-            &mut scratch,
-            &mut output,
-        );
-
-        assert_eq!(output, [777; 32]);
+    fn chroma_is_interpolated_across_blocks_but_not_from_padding() {
+        for (jpeg, cb) in [(H2V2_JPEG, H2V2_CB), (H2V1_JPEG, H2V1_CB), (H1V2_JPEG, H1V2_CB)] {
+            let (jpeg, expected) = (bytes(jpeg), bytes(cb));
+            let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::YCbCr);
+            let pixels = JpegDecoder::new_with_options(ZCursor::new(&jpeg), options)
+                .decode()
+                .unwrap();
+            assert_eq!(pixels.len(), expected.len() * 3);
+            for (i, expected) in expected.iter().enumerate() {
+                let cb = pixels[i * 3 + 1];
+                // the inverse DCT may round differently
+                assert!(cb.abs_diff(*expected) <= 1, "{},{}: {cb} {expected}", i % 18, i / 18);
+            }
+        }
     }
 }

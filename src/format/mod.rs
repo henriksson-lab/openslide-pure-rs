@@ -29,10 +29,19 @@ pub(crate) trait SlideBackend: Send + Sync {
     fn channel_name(&self, channel: u32) -> Option<&str>;
 
     /// Channel indices that composite to a true-colour RGB image, in R, G, B, A
-    /// order. Formats whose channel indices already *are* R, G, B need not
-    /// override this.
+    /// order. Formats whose channel indices already *are* R, G, B, or a single
+    /// gray channel, need not override this.
     fn natural_rgb_channels(&self) -> [Option<u32>; 4] {
-        [Some(0), Some(1), Some(2), None]
+        match self.channel_count() {
+            0 | 1 => [Some(0), Some(0), Some(0), None],
+            2 => [Some(0), Some(1), None, None],
+            _ => [Some(0), Some(1), Some(2), None],
+        }
+    }
+
+    /// Read the colours that OpenSlide gives, which has no channels.
+    fn read_region_default(&self, x: i64, y: i64, level: u32, w: u32, h: u32) -> Result<RgbaImage> {
+        self.read_region_rgba(self.natural_rgb_channels(), x, y, level, w, h)
     }
     fn level_count(&self) -> u32;
     fn level_dimensions(&self, level: u32) -> Option<(u64, u64)>;
