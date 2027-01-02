@@ -513,8 +513,7 @@ fn read_associated_with_tiff_crate(
     let color_type = decoder
         .colortype()
         .map_err(|err| OpenSlideError::Decode(format!("TIFF color type read failed: {err}")))?;
-    let image = decoder
-        .read_image()
+    let image = crate::util::decode_tiff_image(&mut decoder)
         .map_err(|err| OpenSlideError::Decode(format!("TIFF image decode failed: {err}")))?;
 
     decoded_tiff_image_to_rgba(vendor, width, height, image, color_type)

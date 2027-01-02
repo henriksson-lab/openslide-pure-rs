@@ -2665,8 +2665,7 @@ fn get_associated_image_data(path: &Path, dir_index: usize) -> Result<RgbaImage>
     let color_type = decoder
         .colortype()
         .map_err(|err| OpenSlideError::Decode(format!("TIFF color type read failed: {err}")))?;
-    let image = decoder
-        .read_image()
+    let image = crate::util::decode_tiff_image(&mut decoder)
         .map_err(|err| OpenSlideError::Decode(format!("TIFF image decode failed: {err}")))?;
 
     let pixel_count = width as usize * height as usize;
@@ -2808,8 +2807,7 @@ fn openslide_tiff_read_tile_channel(
         u32::try_from(tile_index)
             .map_err(|_| OpenSlideError::Format("Aperio tile index too large".into()))?
     };
-    let image = decoder
-        .read_chunk(chunk_index)
+    let image = crate::util::decode_tiff_chunk(&mut decoder, chunk_index)
         .map_err(|err| OpenSlideError::Decode(format!("TIFF LZW chunk decode failed: {err}")))?;
 
     let (width, height) = decoder.chunk_data_dimensions(chunk_index);

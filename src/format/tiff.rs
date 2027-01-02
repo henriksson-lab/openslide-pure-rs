@@ -2460,8 +2460,7 @@ fn openslide_tiff_read_tile(
 
     let chunk_index = u32::try_from(tile_no)
         .map_err(|_| OpenSlideError::Format("TIFF tile index too large".into()))?;
-    let image = decoder
-        .read_chunk(chunk_index)
+    let image = crate::util::decode_tiff_chunk(&mut decoder, chunk_index)
         .map_err(|err| OpenSlideError::Decode(format!("TIFF LZW chunk decode failed: {err}")))?;
 
     tiff_read_region(image, color_type, width, height)
@@ -2497,7 +2496,7 @@ fn tiff_read_region_planar(
         } else {
             let chunk_index = u32::try_from(chunk_index_u64)
                 .map_err(|_| OpenSlideError::Format("TIFF tile index too large".into()))?;
-            let image = decoder.read_chunk(chunk_index).map_err(|err| {
+            let image = crate::util::decode_tiff_chunk(decoder, chunk_index).map_err(|err| {
                 OpenSlideError::Decode(format!("TIFF planar chunk decode failed: {err}"))
             })?;
             match image {

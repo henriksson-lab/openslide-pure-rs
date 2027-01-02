@@ -310,6 +310,209 @@ pub(crate) fn check_decoded_size(width: u32, height: u32) -> Result<()> {
     Ok(())
 }
 
+/// `Decoder::read_chunk` that also reads LZW data without an end code.
+///
+/// libtiff does not need the end code. The tiff crate 0.11 gives an error without
+/// it, and sometimes also when it is there, although all samples have been decoded:
+/// weezl 0.1 can report `NoProgress` together with the last samples
+/// (<https://github.com/image-rs/image-tiff/issues/395>).
+pub(crate) fn decode_tiff_chunk<R: std::io::Read + std::io::Seek>(
+    decoder: &mut tiff::decoder::Decoder<R>,
+    chunk_index: u32,
+) -> tiff::TiffResult<tiff::decoder::DecodingResult> {
+    match decoder.read_chunk(chunk_index) {
+        Err(err) if is_unexpected_eof(&err) => decode_lzw_chunk(decoder, chunk_index)?.ok_or(err),
+        result => result,
+    }
+}
+
+/// `Decoder::read_image` that also reads LZW data without an end code.
+pub(crate) fn decode_tiff_image<R: std::io::Read + std::io::Seek>(
+    decoder: &mut tiff::decoder::Decoder<R>,
+) -> tiff::TiffResult<tiff::decoder::DecodingResult> {
+    use tiff::decoder::DecodingResult;
+
+    // The tiff crate panics for these, see
+    // https://github.com/image-rs/image-tiff/issues/403
+    let planar = decoder.find_tag_unsigned::<u16>(tiff::tags::Tag::PlanarConfiguration)?;
+    let planar = planar.unwrap_or(1) != 1;
+    if planar && decoder.get_chunk_type() == tiff::decoder::ChunkType::Tile {
+        return Err(tiff::TiffError::IoError(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "tiled image with separate planes",
+        )));
+    }
+
+    let err = match decoder.read_image() {
+        Err(err) if is_unexpected_eof(&err) => err,
+        result => return result,
+    };
+    let (width, height) = decoder.dimensions()?;
+    let (chunk_w, chunk_h) = decoder.chunk_dimensions();
+    if planar || check_decoded_size(width, height).is_err() {
+        return Err(err);
+    }
+    let (width, chunk_w, chunk_h) = (width as usize, chunk_w as usize, chunk_h as usize);
+    let across = width.div_ceil(chunk_w);
+    let count = across * (height as usize).div_ceil(chunk_h);
+    let mut image: Option<(Vec<u8>, usize)> = None;
+    for index in 0..count {
+        // The chunks before the one that failed can have an end code
+        let Some(DecodingResult::U8(chunk)) = decode_lzw_chunk(decoder, index as u32)? else {
+            return Err(err);
+        };
+        let (w, h) = decoder.chunk_data_dimensions(index as u32);
+        let samples = chunk.len() / (w as usize * h as usize);
+        let (data, image_samples) =
+            image.get_or_insert_with(|| (vec![0; width * height as usize * samples], samples));
+        if samples != *image_samples {
+            return Err(err);
+        }
+        let (x, y) = (index % across * chunk_w, index / across * chunk_h);
+        let row_len = w as usize * samples;
+        for (row, src) in chunk.chunks_exact(row_len).enumerate() {
+            let start = ((y + row) * width + x) * samples;
+            data[start..start + row_len].copy_from_slice(src);
+        }
+    }
+    image.map(|(data, _)| DecodingResult::U8(data)).ok_or(err)
+}
+
+fn is_unexpected_eof(err: &tiff::TiffError) -> bool {
+    matches!(err, tiff::TiffError::IoError(err) if err.kind() == std::io::ErrorKind::UnexpectedEof)
+}
+
+/// Decode an LZW compressed strip or tile, cropped to the image.
+///
+/// Returns `None` if it is of another kind, or if it ends before all samples.
+fn decode_lzw_chunk<R: std::io::Read + std::io::Seek>(
+    decoder: &mut tiff::decoder::Decoder<R>,
+    chunk_index: u32,
+) -> tiff::TiffResult<Option<tiff::decoder::DecodingResult>> {
+    use std::io::{Read, SeekFrom};
+    use tiff::decoder::{ChunkType, DecodingResult};
+    use tiff::tags::{ByteOrder, Tag};
+    use tiff::ColorType;
+
+    const COMPRESSION_LZW: u16 = 5;
+    let mut tag = |tag, default: u16| {
+        let value = decoder.find_tag_unsigned::<u16>(tag)?;
+        tiff::TiffResult::Ok(value.unwrap_or(default))
+    };
+    let compression = tag(Tag::Compression, 1)?;
+    let photometric = tag(Tag::PhotometricInterpretation, 0)?;
+    let predictor = tag(Tag::Predictor, 1)?;
+    let file_samples = tag(Tag::SamplesPerPixel, 1)?;
+    let planar = tag(Tag::PlanarConfiguration, 1)?;
+    let sample_format = decoder.find_tag_unsigned_vec::<u16>(Tag::SampleFormat)?;
+    if compression != COMPRESSION_LZW
+        || !matches!(photometric, 1 | 2 | 6)
+        || !matches!(predictor, 1 | 2)
+        || sample_format.is_some_and(|formats| formats.iter().any(|&format| format != 1))
+    {
+        return Ok(None);
+    }
+    let (color_samples, bits) = match decoder.colortype()? {
+        ColorType::Gray(bits) => (1, bits),
+        ColorType::RGB(bits) | ColorType::YCbCr(bits) => (3, bits),
+        ColorType::RGBA(bits) => (4, bits),
+        _ => return Ok(None),
+    };
+    let samples = match planar {
+        1 if usize::from(file_samples) == color_samples => color_samples,
+        2 => 1,
+        _ => return Ok(None),
+    };
+    let sample_size = match bits {
+        8 => 1,
+        16 => 2,
+        _ => return Ok(None),
+    };
+
+    let (chunk_w, chunk_h) = decoder.chunk_dimensions();
+    let (data_w, data_h) = decoder.chunk_data_dimensions(chunk_index);
+    let (offsets, byte_counts) = match decoder.get_chunk_type() {
+        ChunkType::Strip => (Tag::StripOffsets, Tag::StripByteCounts),
+        ChunkType::Tile => (Tag::TileOffsets, Tag::TileByteCounts),
+    };
+    let offsets = decoder.get_tag_u64_vec(offsets)?;
+    let byte_counts = decoder.get_tag_u64_vec(byte_counts)?;
+    let index = chunk_index as usize;
+    let (Some(&offset), Some(&byte_count)) = (offsets.get(index), byte_counts.get(index)) else {
+        return Ok(None);
+    };
+    if data_w == 0 || data_h == 0 || check_decoded_size(chunk_w, chunk_h).is_err() {
+        return Ok(None);
+    }
+    let big_endian = decoder.byte_order() == ByteOrder::BigEndian;
+    let mut encoded = Vec::new();
+    let reader = decoder.inner();
+    reader.seek(SeekFrom::Start(offset))?;
+    reader.take(byte_count).read_to_end(&mut encoded)?;
+
+    // The rows below the image are not needed
+    let row_len = chunk_w as usize * samples * sample_size;
+    let mut data = vec![0; row_len * data_h as usize];
+    if !decode_lzw(&encoded, &mut data) {
+        return Ok(None);
+    }
+    let used = data_w as usize * samples * sample_size;
+    let rows = data.chunks_exact(row_len).map(|row| &row[..used]);
+    if sample_size == 1 {
+        let mut out = Vec::with_capacity(used * data_h as usize);
+        for row in rows {
+            let start = out.len();
+            out.extend_from_slice(row);
+            if predictor == 2 {
+                for i in start + samples..out.len() {
+                    out[i] = out[i].wrapping_add(out[i - samples]);
+                }
+            }
+        }
+        return Ok(Some(DecodingResult::U8(out)));
+    }
+    let mut out: Vec<u16> = Vec::with_capacity(used / 2 * data_h as usize);
+    for row in rows {
+        let start = out.len();
+        out.extend(row.as_chunks::<2>().0.iter().map(|&bytes| {
+            if big_endian {
+                u16::from_be_bytes(bytes)
+            } else {
+                u16::from_le_bytes(bytes)
+            }
+        }));
+        if predictor == 2 {
+            for i in start + samples..out.len() {
+                out[i] = out[i].wrapping_add(out[i - samples]);
+            }
+        }
+    }
+    Ok(Some(DecodingResult::U16(out)))
+}
+
+/// Fill `out` from TIFF LZW data, with or without an end code. Returns whether
+/// there was enough data.
+fn decode_lzw(mut input: &[u8], out: &mut [u8]) -> bool {
+    let mut decoder = weezl::decode::Configuration::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
+        .with_yield_on_full_buffer(true)
+        .build();
+    let mut filled = 0;
+    let mut stalled = false;
+    while filled < out.len() {
+        let result = decoder.decode_bytes(input, &mut out[filled..]);
+        input = &input[result.consumed_in..];
+        filled += result.consumed_out;
+        match result.status {
+            Ok(weezl::LzwStatus::Ok) => stalled = false,
+            // weezl 0.1 can report this with output, or once before it goes on
+            Ok(weezl::LzwStatus::NoProgress) if result.consumed_out > 0 => stalled = false,
+            Ok(weezl::LzwStatus::NoProgress) if !stalled => stalled = true,
+            _ => break,
+        }
+    }
+    filled == out.len()
+}
+
 /// Read a TIFF tile or strip with the full size of the tile, like libtiff.
 ///
 /// The tiff crate crops tiles at the right and bottom edge to the image, so they
@@ -332,7 +535,7 @@ pub(crate) fn read_tiff_chunk<R: std::io::Read + std::io::Seek>(
         out
     }
 
-    let image = decoder.read_chunk(chunk_index)?;
+    let image = decode_tiff_chunk(decoder, chunk_index)?;
     let from = decoder.chunk_data_dimensions(chunk_index);
     let to = decoder.chunk_dimensions();
     if decoder.get_chunk_type() == ChunkType::Strip || from == to {
@@ -1448,5 +1651,88 @@ mod tests {
         let written = ZSTD_compress(&mut compressed, &data, 19);
         assert!(!ZSTD_isError(written));
         assert!(check_zstd_size(written, data.len()).is_ok());
+    }
+
+    /// Tile or image of LZW literals without an end code, in a TIFF file.
+    fn lzw_tiff(samples: &[u8], width: u32, end_code: bool, cut: usize, tags: [u16; 2]) -> Vec<u8> {
+        let [bits, predictor] = tags;
+        // Clear code, then one 9-bit code per byte: too few to need wider codes
+        assert!(samples.len() < 250);
+        let mut codes = vec![256u16];
+        codes.extend(samples.iter().map(|&value| u16::from(value)));
+        if end_code {
+            codes.push(257);
+        }
+        let mut data = vec![0u8; (codes.len() * 9).div_ceil(8)];
+        for (i, code) in codes.iter().enumerate() {
+            for bit in 0..9 {
+                let at = i * 9 + bit;
+                data[at / 8] |= ((code >> (8 - bit) & 1) as u8) << (7 - at % 8);
+            }
+        }
+        data.truncate(data.len() - cut);
+        let height = (samples.len() / (usize::from(bits) / 8)) as u32 / width;
+        let mut file = b"II*\0\x08\0\0\0".to_vec();
+        let entries: [(u16, u32); 10] = [
+            (256, width),
+            (257, height),
+            (258, bits.into()),
+            (259, 5),
+            (262, 1),
+            (273, 8 + 2 + 12 * 10 + 4),
+            (277, 1),
+            (278, height),
+            (279, data.len() as u32),
+            (317, predictor.into()),
+        ];
+        file.extend((entries.len() as u16).to_le_bytes());
+        for (tag, value) in entries {
+            file.extend(tag.to_le_bytes());
+            file.extend(4u16.to_le_bytes());
+            file.extend(1u32.to_le_bytes());
+            file.extend(value.to_le_bytes());
+        }
+        file.extend([0; 4]);
+        file.extend(data);
+        file
+    }
+
+    #[test]
+    fn lzw_without_end_code_is_read_when_complete() {
+        use tiff::decoder::{Decoder, DecodingResult};
+
+        let open = |file: Vec<u8>| Decoder::new(std::io::Cursor::new(file)).unwrap();
+        // Many sizes, as the error of the tiff crate depends on the alignment
+        for height in 1..50u32 {
+            let samples: Vec<u8> = (0..height * 5).map(|i| (i * 37) as u8).collect();
+            let mut sums = samples.clone();
+            for row in sums.as_chunks_mut::<5>().0 {
+                for i in 1..5 {
+                    row[i] = row[i].wrapping_add(row[i - 1]);
+                }
+            }
+            for end_code in [true, false] {
+                for (predictor, expected) in [(1, &samples), (2, &sums)] {
+                    let file = lzw_tiff(&samples, 5, end_code, 0, [8, predictor]);
+                    let image = decode_tiff_image(&mut open(file.clone())).unwrap();
+                    assert!(matches!(image, DecodingResult::U8(data) if data == *expected));
+                    let chunk = decode_tiff_chunk(&mut open(file), 0).unwrap();
+                    assert!(matches!(chunk, DecodingResult::U8(data) if data == *expected));
+                }
+            }
+            let cut = lzw_tiff(&samples, 5, false, 2, [8, 1]);
+            assert!(decode_tiff_image(&mut open(cut.clone())).is_err());
+            assert!(decode_tiff_chunk(&mut open(cut), 0).is_err());
+        }
+        // 16 bits, two rows of two samples
+        let samples = [1, 2, 3, 4, 5, 6, 7, 8];
+        for (predictor, expected) in [
+            (1, [0x0201, 0x0403, 0x0605, 0x0807]),
+            (2, [0x0201, 0x0604, 0x0605, 0x0e0c]),
+        ] {
+            let mut decoder = open(lzw_tiff(&samples, 2, false, 0, [16, predictor]));
+            let chunk = decode_lzw_chunk(&mut decoder, 0).unwrap();
+            assert!(matches!(chunk, Some(DecodingResult::U16(data)) if data == expected));
+        }
     }
 }

@@ -6,6 +6,7 @@ Includes full **Mirax (.mrxs)** support from 3DHISTECH scanners; format reverse 
 trying to [address long-standing problems with this format](https://www.openmicroscopy.org/2016/01/06/format-support.html).
 Fix yet to be contributed upstream (more testing needed)
 
+* 2027-01-02: LZW compressed TIFF tiles and images without an end code, or that the `tiff` crate wrongly rejects, can be read; newer OpenJPEG and JPEG XR translations
 * 2027-01-02: Mirax: red and blue are no longer swapped in `read_region_argb` and `openslide_read_region`, and exported slides have all colours; chroma of JPEG images is enlarged as in libjpeg; NDPI and VMS slides have the quickhash and the other properties of OpenSlide; DICOM slides no longer have properties for each frame; gray TIFF slides can be read with these functions too
 * 2027-01-02: Regions that start between two pixels of a level are interpolated, and pixels outside the slide are transparent, as in OpenSlide (TIFF-based, NDPI/VMS and DICOM slides); DICOM files that are also TIFF open as DICOM unless named `.tif`/`.tiff`
 * 2027-01-02: Closer to OpenSlide: colours of JPEG images in TIFF files follow the TIFF tag, reduced NDPI/VMS levels are averaged, DICOM properties keep the text in the file, and Zeiss, Sakura and VMU slides are transparent outside of the tiles

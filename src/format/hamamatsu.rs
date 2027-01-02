@@ -4906,8 +4906,7 @@ fn read_lzw_ndpi_region(
     let color_type = decoder
         .colortype()
         .map_err(|err| OpenSlideError::Decode(format!("TIFF color type read failed: {err}")))?;
-    let image = decoder
-        .read_image()
+    let image = crate::util::decode_tiff_image(&mut decoder)
         .map_err(|err| OpenSlideError::Decode(format!("TIFF LZW decode failed: {err}")))?;
     let ::tiff::decoder::DecodingResult::U8(data) = image else {
         return Err(OpenSlideError::Decode(

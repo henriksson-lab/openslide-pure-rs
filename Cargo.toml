@@ -37,12 +37,13 @@ byteorder = "1"
 flate2 = "1"
 lru = "0.12"
 tiff = "0.11"
+weezl = "0.1.12"
 zstd-pure-rs = { version = "0.4.0" }
 dicom-toolkit-jpeg2000 = { version = "0.5", default-features = false, features = ["std", "openjph-htj2k"] }
-openjp2 = { package = "openjpeg2-pure-rs", version = "0.2.0", git = "https://github.com/henriksson-lab/openjpeg2-pure-rs", rev = "6a719002e45e25076c91a5462da5ab9925cb6e0f" }
+openjp2 = { package = "openjpeg2-pure-rs", version = "0.2.0", git = "https://github.com/henriksson-lab/openjpeg2-pure-rs", rev = "4a88dd09705411cdb0bc2ed7698cae44eb5b50fc" }
 jpegli = { package = "pure_jpegli", version = "1.0" }
 jpegls = { package = "pure_jpegls", version = "1.0" }
-jpegxr_pure_rs = { package = "jpegxr-pure-rs", version = "0.2.0", git = "https://github.com/henriksson-lab/jpegxr-pure-rs", rev = "075023bd4a5a784ef2890a5baa9edb1944ef1bf2", optional = true }
+jpegxr_pure_rs = { package = "jpegxr-pure-rs", version = "0.2.0", git = "https://github.com/henriksson-lab/jpegxr-pure-rs", rev = "ecd6d8dde300d77325ab9a2b40c90d6b9c23fda3", optional = true }
 
 [features]
 default = []

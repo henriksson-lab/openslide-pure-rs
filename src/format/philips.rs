@@ -1227,8 +1227,7 @@ fn read_associated_with_tiff_crate(path: &Path, dir_index: usize) -> Result<Rgba
     let color_type = decoder
         .colortype()
         .map_err(|err| OpenSlideError::Decode(format!("TIFF color type read failed: {err}")))?;
-    let image = decoder
-        .read_image()
+    let image = crate::util::decode_tiff_image(&mut decoder)
         .map_err(|err| OpenSlideError::Decode(format!("TIFF image decode failed: {err}")))?;
 
     let pixel_count = width as usize * height as usize;
