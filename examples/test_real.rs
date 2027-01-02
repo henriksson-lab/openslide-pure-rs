@@ -1,10 +1,10 @@
 use openslide_pure_rs::OpenSlide;
 
 fn main() {
-    let path = std::env::args().nth(1).unwrap_or_else(|| {
-        "/home/mahogny/github/claude/teresa_points/teresa_data/2079 MRXS FILES/2079_R1.mrxs"
-            .to_string()
-    });
+    let Some(path) = std::env::args().nth(1) else {
+        eprintln!("usage: test_real <slide>");
+        std::process::exit(2);
+    };
 
     let slide = OpenSlide::open(&path).unwrap();
     let (w0, h0) = slide.level_dimensions(0).unwrap();

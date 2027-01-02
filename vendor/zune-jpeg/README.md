@@ -1,3 +1,8 @@
+> This is a modified copy of [zune-jpeg](https://github.com/etemesi254/zune-image), made for
+> [openslide-pure-rs](https://github.com/henriksson-lab/openslide-rs). Use the original for anything else, and
+> do not report problems with this copy to its authors. Changes: decoding of regions and at reduced size
+> as in libjpeg, TIFF JPEG tables, a choice of input colour space, and chroma upsampling as in libjpeg.
+
 # Zune-JPEG
 
 A fast, correct and safe jpeg decoder in pure Rust.

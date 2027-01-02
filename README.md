@@ -6,6 +6,7 @@ Includes full **Mirax (.mrxs)** support from 3DHISTECH scanners; format reverse 
 trying to [address long-standing problems with this format](https://www.openmicroscopy.org/2016/01/06/format-support.html).
 Fix yet to be contributed upstream (more testing needed)
 
+* 2027-01-02 **v0.2.2** on crates.io, with everything below
 * 2027-01-02: LZW compressed TIFF tiles and images without an end code, or that the `tiff` crate wrongly rejects, can be read; newer OpenJPEG and JPEG XR translations
 * 2027-01-02: Mirax: red and blue are no longer swapped in `read_region_argb` and `openslide_read_region`, and exported slides have all colours; chroma of JPEG images is enlarged as in libjpeg; NDPI and VMS slides have the quickhash and the other properties of OpenSlide; DICOM slides no longer have properties for each frame; gray TIFF slides can be read with these functions too
 * 2027-01-02: Regions that start between two pixels of a level are interpolated, and pixels outside the slide are transparent, as in OpenSlide (TIFF-based, NDPI/VMS and DICOM slides); DICOM files that are also TIFF open as DICOM unless named `.tif`/`.tiff`
@@ -49,82 +50,43 @@ and dependency caveats are recorded.
 Source for the original OpenSlide format list:
 [Virtual slide formats understood by OpenSlide](https://openslide.org/formats/).
 
-## Real-data parity and benchmark snapshot
+## Comparison with OpenSlide
 
 The Rust translation tracks upstream OpenSlide through commit
-[`d2236a83cd4bffcab49cc0b8a95b5e4597656a93`](https://github.com/openslide/openslide/commit/d2236a83cd4bffcab49cc0b8a95b5e4597656a93).
-The vendored C reference is `7bebe7ee2b51`. The intervening commits cover CI,
-dependencies, and test tooling without changing the C source.
-The benchmark runner uses openslide-python 1.4.3 with libopenslide 3.4.1.
-Checked-in benchmark baselines use command
-`scripts/bench-realdata.py --cpu-list 0-3 --region-size 128 --regions-per-level 1`.
-RSS is maximum resident set size from `/usr/bin/time -v`.
+[`9b96e1add99e09b23c47a4e18e05450d507c8747`](https://github.com/openslide/openslide/commit/9b96e1add99e09b23c47a4e18e05450d507c8747).
+The vendored C reference is `7bebe7ee2b51`; later commits do not change the C source.
 
-| Reader | Status | Fixture set | Rust read_s / RSS KiB | Original read_s / RSS KiB | Speed vs original | RSS vs original | Notes |
-|---|---|---|---:|---:|---:|---:|---|
-| Aperio | Fixture-verified (SVS subset) | aperio | `0.060252 / 13560; 0.002486 / 5760` | `0.086509 / 33564; 0.011369 / 30960` | 1.44x; 4.57x | 0.40x; 0.19x | |
-| ARGOS | Experimental (reference blocked) | argos | n/a | n/a | n/a | n/a | |
-| DICOM | Experimental (limited exact data) | dicom | `0.000358-0.000471 / 6720-7040` | `0.006836-0.008807 / 32320-34560` | 18-19x | 0.19-0.21x | |
-| Hamamatsu NDPI | Fixture-verified (CMU-1/2/3 subset) | hamamatsu-ndpi | `0.018366 / 11316; 0.017641 / 13616; 0.017522 / 16100; 0.018459 / 11344` | `0.044650 / 36892; 0.047983 / 39020; 0.049154 / 41172; 0.042145 / 36920` | 2.43x; 2.72x; 2.81x; 2.28x | 0.31x; 0.35x; 0.39x; 0.31x | |
-| Hamamatsu VMS | Fixture-verified (CMU-1/2/3 subset) | hamamatsu-vms | `0.028689 / 10168; 0.021541 / 10488; 0.020215 / 11128; 0.026865 / 10164` | `0.054574 / 38080; 0.059653 / 39680; 0.053840 / 41600; 0.053557 / 38080` | 1.90x; 2.77x; 2.66x; 1.99x | 0.27x; 0.26x; 0.27x; 0.27x | |
-| Hamamatsu VMU/NGR | Experimental (no real fixture) | hamamatsu-vmu-ngr | n/a | n/a | n/a | n/a | |
-| Huron | Experimental (reference blocked) | huron | n/a | n/a | n/a | n/a | |
-| Leica | Fixture-verified (SCN subset) | leica | `0.005764 / 8264; 0.029645 / 8576` | `0.017001 / 32320; 0.047260 / 41920` | 2.95x; 1.59x | 0.26x; 0.20x | |
-| MIRAX / 3DHISTECH | Experimental (bounded drift) | mirax | `0.009790 / 18984; 0.002011 / 10748` | `0.055555 / 33280; 0.070875 / 31344` | 5.67x; 35.24x | 0.57x; 0.34x | |
-| Philips | Fixture-verified (Philips-1) | philips | `0.027797 / 14400` | `0.047869 / 38720` | 1.72x | 0.37x | |
-| Sakura | Experimental (no fixture) | sakura | n/a | n/a | n/a | n/a | |
-| Trestle | Fixture-verified (CMU-1) | trestle | `0.038104 / 23360; 0.054048 / 21760` | `0.041948 / 40640; 0.095293 / 40640` | 1.10x; 1.76x | 0.57x; 0.54x | |
-| Ventana | Fixture-verified (BIF AOI subset) | ventana | `0.338834 / 54632; 0.201066 / 67028` | `0.381548 / 89400; 0.231555 / 82968` | 1.13x; 1.15x | 0.61x; 0.81x | |
-| Zeiss CZI | Experimental (reference blocked) | zeiss | n/a | n/a | n/a | n/a | |
-| Generic TIFF | Experimental (bounded drift) | generic-tiff | `0.027844 / 8320` | `0.107404 / 34236` | 3.86x | 0.24x | |
+On 2027-01-02 the crate was compared with this version of the C library on 55 public test slides:
+levels, downsamples, properties, all associated images, and regions at whole and fractional
+positions. The levels, downsamples and lists of associated images are the same for all of them. The table gives
+the largest difference in any channel, out of 255, in the sampled regions and in the associated images.
 
-Latest affected-format run: 2026-07-28, dirty working tree after the no-C
-JPEG/JPEG2000/compositor changes. This is an ad-hoc local refresh, not the
-strict stable-runner baseline in `fixtures/bench-baseline.json`. Command:
-`scripts/bench-realdata.py --data-dir /tmp/openslide-readme-bench --rust-bench /tmp/openslide-rs-target/release/examples/bench_real --jobs 1 --runner-profile readme-current-2026-07-28 --cpu-list 0-3 --region-size 128 --regions-per-level 1 --repeats 1 --json /tmp/openslide-readme-bench-current.json`.
-All rows opened in both implementations and matched level/region/pixel counts,
-but the sampled RGB checksums differ after the Rust codec/compositor switch, so
-these rows are benchmark evidence, not exact parity evidence.
-Follow-up tolerance parity with `scripts/parity-check.py --region-size 128
---regions-per-level 1 --pixel-tol 2.0` passed for all affected rows. Worst
-opaque-pixel mean absolute channel error was below 1.0 in each case; the
-remaining checksum drift is consistent with pure-Rust JPEG/JPEG2000 rounding
-and low-alpha edge compositing differences from libjpeg/OpenJPEG/Cairo.
+| Format | Extensions | Slides | Regions | Associated images | Notes |
+|---|---|---:|---:|---:|---|
+| Aperio | `.svs`, `.tif` | 7 | 3 | 3 | |
+| ARGOS | `.avs` | 2 | 3 | 3 | |
+| DICOM | `.dcm` | 8 | 3 | 3 | Some properties are missing (D018) |
+| Generic tiled TIFF | `.tif` | 1 | 3 | 3 | |
+| Hamamatsu NDPI | `.ndpi` | 8 | 4 | 3 | |
+| Hamamatsu VMS | `.vms` | 3 | 3 | 1 | |
+| Hamamatsu VMU/NGR | `.vmu`, `.ngr` | 0 | | | **No real slide to test with** |
+| Huron | `.tif` | 3 | 4 | 0 | |
+| Leica | `.scn` | 2 | 3 | 3 | |
+| MIRAX / 3DHISTECH | `.mrxs` | 9 | 5 | 3 | Differs on purpose at the higher levels (D009) |
+| Philips | `.tiff` | 4 | 3 | 3 | |
+| Sakura | `.svslide` | 0 | | | **No real slide to test with** |
+| Trestle | `.tif` | 3 | 5 | 3 | |
+| Ventana | `.bif`, `.tif` | 2 | 5 | 3 | Also opens `Ventana-1.bif`, which OpenSlide refuses |
+| Zeiss CZI | `.czi` | 3 | 3 | 3 | With the feature `jpegxr` also JPEG XR files, which OpenSlide refuses |
 
-| Slide | Affected path | Status | Rust read_s / RSS KiB | Original read_s / RSS KiB | Speed vs original | RSS vs original | Notes |
-|---|---|---|---:|---:|---:|---:|---|
-| `CMU-1-Small-Region.svs` | Aperio JPEG + Rust compositor | Mismatch | `0.002486 / 5760` | `0.011369 / 30960` | 4.57x | 0.19x | rgb_checksum: rust=4973315 reference=4973117 |
-| `JP2K-33003-1.svs` | Aperio JPEG 2000 via `openjpeg2-pure-rs` | Mismatch | `0.044944 / 8640` | `0.060446 / 32552` | 1.34x | 0.27x | rgb_checksum: rust=33469391 reference=33508684 |
-| `CMU-1.tiff` | Generic TIFF JPEG + Rust compositor | Mismatch | `0.027844 / 8320` | `0.107404 / 34236` | 3.86x | 0.24x | rgb_checksum: rust=107315276 reference=107346196 |
-| `CMU-1-Saved-1_16.mrxs` | MIRAX JPEG crop/composite | Mismatch | `0.009790 / 18984` | `0.055555 / 33280` | 5.67x | 0.57x | rgb_checksum: rust=3998181 reference=4005168 |
-| `Mirax2-Fluorescence-2.mrxs` | MIRAX JPEG crop/composite | Mismatch | `0.002011 / 10748` | `0.070875 / 31344` | 35.24x | 0.34x | rgb_checksum: rust=163897 reference=164350 |
-| `CMU-1.tif` | Trestle JPEG + Rust compositor | Mismatch | `0.054048 / 21760` | `0.095293 / 40640` | 1.76x | 0.54x | rgb_checksum: rust=76829858 reference=76871296 |
-| `OS-1.bif` | Ventana TIFF/JPEG + Rust compositor | Mismatch | `0.338834 / 54632` | `0.381548 / 89400` | 1.13x | 0.61x | rgb_checksum: rust=89700212 reference=90030435 |
+The remaining differences are rounding in the JPEG, JPEG 2000 and drawing code. Deliberate ones are
+listed in [DEVIATIONS.md](DEVIATIONS.md), and faults of OpenSlide itself in
+[UPSTREAM_BUGS.md](UPSTREAM_BUGS.md). The synthetic debug backend of OpenSlide
+(`OPENSLIDE_DEBUG=synthetic`) is included too.
 
-Downloadable follow-up fixtures from OpenSlide testdata:
-
-```sh
-scripts/download-openslide-testdata.py --format argos --format huron --format mirax --format philips --format zeiss --format generic-tiff --extract --allow-distributable
-```
-
-| Format / backend | Extensions | Original OpenSlide | This crate | Notes |
-|------------------|------------|--------------------|------------|-------|
-| ARGOS | `.avs` | Supported in newer upstream | Experimental (reference blocked) | Public `Argos-1-Stacked.avs` is present and Rust-readable, but parity is blocked because the installed OpenSlide 3.4.1 reference stack predates ARGOS support and reports `generic-tiff`. |
-| Aperio | `.svs`, `.tif` | Supported | Fixture-verified (SVS subset) | Exact on one private SVS fixture; public `CMU-1-Small-Region.svs` now has bounded codec drift with the pure-Rust JPEG path. Covers the audited tiled-TIFF/JPEG paths; broader libtiff layout coverage remains limited. |
-| DICOM | `.dcm` | Supported | Experimental (limited exact data) | Exact on three readable single-level local members only. Full-pyramid WSI, multi-plane, and multi-optical-path parity are not yet proven; unsupported layouts remain expected. |
-| Hamamatsu NDPI | `.ndpi` | Supported | Fixture-verified (CMU-1/2/3 subset) | Exact on private/public `CMU-1.ndpi` and local DNL `CMU-2.ndpi`/`CMU-3.ndpi` fixtures. Complex NDPI layouts remain unsupported. |
-| Hamamatsu VMS | `.vms` | Supported | Fixture-verified (CMU-1/2/3 subset) | Exact on private VMS CMU-1/2/3 and public VMS `CMU-1` fixtures, including map and macro sidecar paths. |
-| Hamamatsu VMU/NGR | `.vmu`, `.ngr` | Supported | Experimental (no real fixture) | Parser and read paths exist, but no local or public real fixture has been added to the audit manifest yet. |
-| Huron | `.tif` | Supported in newer upstream | Experimental (reference blocked) | Public Huron JPEG, 40x JPEG, and uncompressed fixtures are present and Rust-readable, but parity is blocked because the installed OpenSlide 3.4.1 reference stack predates Huron support and reports `generic-tiff`. |
-| Leica | `.scn` | Supported | Fixture-verified (SCN subset) | Exact on the SCN subset covered by private `Leica-1` and multi-area `Leica-2` fixtures. Other Leica fixtures are not reference-openable or remain outside that subset. |
-| MIRAX / 3DHISTECH | `.mrxs` | Supported | Experimental (bounded drift) | Public brightfield `CMU-1-Saved-1_16` and fluorescence `Mirax2-Fluorescence-2` fixtures have bounded codec/compositor drift after the pure-Rust JPEG/compositor switch; associated macro/label/thumbnail metadata remains covered. |
-| Philips | `.tiff` | Supported | Fixture-verified (Philips-1) | Exact on public `Philips-1.tiff`; tile reads delegate to the generic TIFF reader. |
-| Sakura | `.svslide` | Supported | Experimental (no fixture) | Sakura SQLite detection and tile lookup are implemented, but no local or public fixture has been found. |
-| Synthetic | empty path with `OPENSLIDE_DEBUG=synthetic` | Supported | Debug backend (embedded corpus copied) | Mirrors upstream's debug-gated synthetic backend; this is test infrastructure, not a real fixture-backed reader. |
-| Trestle | `.tif` | Supported | Fixture-verified (CMU-1) | Private `CMU-1.tif` remains exact real-data parity evidence; public `CMU-1.tif` has bounded codec/compositor drift after the pure-Rust JPEG/compositor switch. Broader libtiff layout coverage remains limited. |
-| Ventana | `.bif`, `.tif` | Supported | Fixture-verified (BIF AOI subset) | Subpixel-AOI `OS-2.bif` remains exact real-data parity evidence; `OS-1.bif` has bounded codec/compositor drift after the pure-Rust JPEG/compositor switch. Public/local `Ventana-1.bif` fixtures are not reference-openable with the installed OpenSlide stack. |
-| Zeiss | `.czi` | Supported | Experimental (reference blocked) | Rust opens audited public preview/JXR-adjacent fixtures, but reference OpenSlide could not open comparable local/public CZI fixtures. JPEG XR requires `--features jpegxr` and still needs fixture-backed parity. |
-| Generic tiled TIFF | `.tif` | Supported | Experimental (bounded drift) | Public `CMU-1.tiff` has bounded codec drift with the pure-Rust JPEG path. This backend covers audited tiled TIFF paths; broader libtiff codec/layout coverage remains limited. |
+Speed has not been measured again after these changes. In July 2026, reading small regions was about as
+fast as with OpenSlide 3.4.1 or up to five times faster in most formats, with 0.2 to 0.8 times the memory
+(`scripts/bench-realdata.py`).
 
 The JPEG, PNG, and BMP decoders in this crate are tile/associated-image
 decoders. Container support is listed separately above; reader maturity labels
@@ -195,14 +157,11 @@ are checked before requests reach that backend hook. JPEG XR has a
 decoder-facing API with request/options types, expected CZI
 pixel layouts, decoded-image validation, grayscale channel extraction, backend
 metadata/capabilities, a backend config wrapper, a no-backend implementation
-for default builds/tests, and a feature-gated native default backend. Format
+for default builds/tests, and a feature-gated default backend. Format
 handlers route through a central decoder facade. The
-optional `jpegxr` feature links the `jpegxr` crate's bundled Microsoft C
-codec wrapper as a native backend for normalized Gray8/Gray16/GrayFloat/Gray32
-fixed-point/Bgr24/Bgr48/BgrFloat/Bgra32 layouts, including premultiplied BGRA/RGBA
-normalization to straight BGRA; default builds still report JPEG XR as
-`UnsupportedFormat` when no backend is linked. The older `jpegxr-backend`
-feature name is kept as an alias. JPEG 2000 still needs broader
+optional `jpegxr` feature adds [jpegxr-pure-rs](https://github.com/henriksson-lab/jpegxr-pure-rs),
+a pure Rust translation of Microsoft's codec; without it, JPEG XR is reported as
+`UnsupportedFormat`. The older `jpegxr-backend` feature name is kept as an alias. JPEG 2000 still needs broader
 real-file fixture coverage and layout coverage; JPEG XR still needs fixture
 parity plus broader color and bit-depth handling before it can promote reader
 maturity.
